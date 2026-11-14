@@ -399,7 +399,7 @@ class DialogueManager:
             # 2. 쿼리 분석
             analysis = await self.analyze_query(session)
             if not analysis:
-                raise Exception("쿼리 분석 실패")
+                raise Exception("Query analysis failed.")
             
             # 3. 파라미터 수집 (필요한 경우)
             if getattr(analysis, 'requires_interaction', False):

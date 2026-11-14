@@ -13,6 +13,12 @@ import asyncio
 from typing import Dict, Any, Optional, List
 
 
+def llm_call_timeout(llm):
+    # 지연 import — 모듈 최상단에서 llm_client 를 부르면 utils/__init__ → agent 순환에 걸린다.
+    from ..utils.llm_client import llm_call_timeout as _t
+    return _t(llm)
+
+
 class ReActMixin:
     """ReAct 패턴 — Thought/Action/Observation 루프."""
 
@@ -92,11 +98,11 @@ Always think step by step. Never skip the Thought step."""
             try:
                 if tools and tool_executors:
                     response = await asyncio.wait_for(
-                        llm.invoke_with_tools(messages, tools=tools), timeout=15
+                        llm.invoke_with_tools(messages, tools=tools), timeout=llm_call_timeout(llm)
                     )
                 else:
                     response = await asyncio.wait_for(
-                        llm.invoke_messages(messages), timeout=15
+                        llm.invoke_messages(messages), timeout=llm_call_timeout(llm)
                     )
             except HarnessBudgetExceeded:
                 raise  # 예산 초과는 '실패한 LLM 호출'이 아니다 — 삼키면 하네스 차단이 정상 답으로 둔갑한다

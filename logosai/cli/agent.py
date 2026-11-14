@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-LogosAI ACP 클라이언트 CLI 도구
+LogosAI ACP client CLI tool
 
-이 모듈은 명령행에서 LogosAI ACP 클라이언트를 쉽게 사용할 수 있는 인터페이스를 제공합니다.
+This module provides a command-line interface for the LogosAI ACP client.
 """
 
 import os
@@ -14,13 +14,13 @@ from typing import Dict, Any, Optional, List
 import time
 
 try:
-    # LogosAI ACP 모듈 가져오기
+    # Import the LogosAI ACP modules
     from logosai.acp import create_client, __version__
 except ImportError:
-    print("LogosAI ACP 모듈을 찾을 수 없습니다.")
+    print("Could not find the LogosAI ACP modules.")
     sys.exit(1)
 
-# 로깅 설정
+# Logging setup
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
@@ -29,135 +29,135 @@ logger = logging.getLogger("logosai-agent")
 
 
 def parse_arguments():
-    """명령행 인수 파싱"""
+    """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
-        description="LogosAI ACP 클라이언트 도구",
+        description="LogosAI ACP client tool",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
     
-    # 클라이언트 설정
+    # Client settings
     parser.add_argument(
         "--url", 
         default="http://localhost:8080/jsonrpc", 
-        help="ACP 서버 URL"
+        help="ACP server URL"
     )
     parser.add_argument(
         "--timeout", 
         type=int, 
         default=30, 
-        help="요청 타임아웃 (초)"
+        help="Request timeout (seconds)"
     )
     
-    # 동작 모드
+    # Mode of operation
     subparsers = parser.add_subparsers(
         dest="command",
-        help="실행할 명령",
+        help="Command to run",
         required=True
     )
     
-    # 쿼리 명령
+    # query command
     query_parser = subparsers.add_parser(
         "query",
-        help="에이전트에 쿼리 전송"
+        help="Send a query to the agent"
     )
     query_parser.add_argument(
         "query_text",
-        help="전송할 쿼리 텍스트"
+        help="Query text to send"
     )
     query_parser.add_argument(
         "--context",
-        help="컨텍스트 정보 (JSON 형식)"
+        help="Context information (JSON)"
     )
     query_parser.add_argument(
         "--output",
         choices=["text", "json", "pretty"],
         default="pretty",
-        help="출력 형식 (text: 텍스트만, json: JSON 원본, pretty: 예쁘게 포맷팅)"
+        help="Output format (text: text only, json: raw JSON, pretty: pretty-printed)"
     )
     
-    # 에이전트 정보 명령
+    # agent info command
     info_parser = subparsers.add_parser(
         "info",
-        help="에이전트 정보 조회"
+        help="Show agent information"
     )
     
-    # 서버 정보 명령
+    # server info command
     server_parser = subparsers.add_parser(
         "server",
-        help="서버 정보 조회"
+        help="Show server information"
     )
     
-    # 일반 메서드 호출 명령
+    # generic method call command
     method_parser = subparsers.add_parser(
         "method",
-        help="사용자 정의 메서드 호출"
+        help="Call a custom method"
     )
     method_parser.add_argument(
         "method_name",
-        help="호출할 메서드 이름"
+        help="Name of the method to call"
     )
     method_parser.add_argument(
         "--params",
-        help="메서드 매개변수 (JSON 형식)"
+        help="Method parameters (JSON)"
     )
     
-    # 대화형 쉘 명령
+    # interactive shell command
     shell_parser = subparsers.add_parser(
         "shell",
-        help="대화형 쉘 시작"
+        help="Start an interactive shell"
     )
     shell_parser.add_argument(
         "--history-file",
-        help="대화 기록을 저장할 파일 경로"
+        help="File path for saving the conversation history"
     )
 
-    # 새 에이전트 스캐폴딩 명령 (Phase 2, 2026-07-06)
+    # new-agent scaffolding command (Phase 2, 2026-07-06)
     new_parser = subparsers.add_parser(
         "new",
-        help="새 에이전트 템플릿(.py) 생성"
+        help="Create a new agent template (.py)"
     )
     new_parser.add_argument(
         "name",
-        help="에이전트 이름 (snake_case 권장, 예: weather_bot)"
+        help="Agent name (snake_case recommended, e.g. weather_bot)"
     )
     new_parser.add_argument(
         "--dir",
         default=".",
-        help="생성 위치 (기본: 현재 디렉토리)"
+        help="Where to create it (default: current directory)"
     )
 
-    # 로깅 설정
+    # Logging setup
     parser.add_argument(
         "--verbose",
         "-v", 
         action="store_true", 
-        help="상세 로깅 활성화"
+        help="Enable verbose logging"
     )
     parser.add_argument(
         "--quiet", 
         "-q", 
         action="store_true", 
-        help="로깅 비활성화"
+        help="Disable logging"
     )
     parser.add_argument(
         "--no-color",
         action="store_true",
-        help="색상 출력 비활성화"
+        help="Disable colored output"
     )
     
-    # 버전 정보
+    # Version info
     parser.add_argument(
         "--version", 
         action="version", 
         version=f"LogosAI ACP Client v{__version__}",
-        help="버전 정보 출력 후 종료"
+        help="Print version and exit"
     )
     
     return parser.parse_args()
 
 
 def configure_logging(verbose: bool, quiet: bool) -> None:
-    """로깅 레벨 설정"""
+    """Set the logging level."""
     if quiet:
         logger.setLevel(logging.WARNING)
     elif verbose:
@@ -167,7 +167,7 @@ def configure_logging(verbose: bool, quiet: bool) -> None:
 
 
 def print_colored(text: str, color: str = None, no_color: bool = False):
-    """색상 텍스트 출력"""
+    """Print colored text."""
     if no_color:
         print(text)
         return
@@ -184,13 +184,13 @@ def print_colored(text: str, color: str = None, no_color: bool = False):
     }
     
     if sys.platform == "win32":
-        # Windows에서 ANSI 색상 활성화 시도
+        # Try to enable ANSI colors on Windows
         try:
             import ctypes
             kernel32 = ctypes.windll.kernel32
             kernel32.SetConsoleMode(kernel32.GetStdHandle(-11), 7)
         except (AttributeError, OSError):
-            # 색상을 사용할 수 없는 경우 일반 텍스트 출력
+            # Fall back to plain text when colors are unavailable
             print(text)
             return
     
@@ -201,33 +201,33 @@ def print_colored(text: str, color: str = None, no_color: bool = False):
 
 
 def format_json(data: Any, indent: int = 2) -> str:
-    """JSON 데이터 포맷팅"""
+    """Format JSON data."""
     return json.dumps(data, indent=indent, ensure_ascii=False)
 
 
 def handle_query(client, args) -> int:
-    """쿼리 명령 처리"""
+    """Handle the query command."""
     query_text = args.query_text
     
-    # 컨텍스트 파싱
+    # Parse the context
     context = None
     if args.context:
         try:
             context = json.loads(args.context)
         except json.JSONDecodeError:
-            print_colored("컨텍스트 JSON 파싱 오류", "red", args.no_color)
+            print_colored("Could not parse the context: it must be valid JSON", "red", args.no_color)
             return 1
     
-    # 쿼리 전송
-    logger.debug(f"쿼리 전송: {query_text}")
+    # Send the query
+    logger.debug(f"Sending query: {query_text}")
     response = client.query(query_text, context)
     
-    # 오류 처리
+    # Error handling
     if "error" in response:
-        print_colored(f"오류: {response['error']}", "red", args.no_color)
+        print_colored(f"Error: {response['error']}", "red", args.no_color)
         return 1
     
-    # 결과 출력
+    # Print the result
     if args.output == "json":
         print(json.dumps(response))
     elif args.output == "text":
@@ -245,31 +245,31 @@ def handle_query(client, args) -> int:
         if "result" in response and isinstance(response["result"], dict):
             result = response["result"]
             
-            # 출력 형식 결정
+            # Decide the output format
             if "content" in result and isinstance(result["content"], dict):
                 content = result["content"]
                 
                 if "answer" in content:
-                    print_colored("\n결과:", "cyan", args.no_color)
+                    print_colored("\nResult:", "cyan", args.no_color)
                     print_colored(content["answer"], "white", args.no_color)
                     
                     if "key_points" in content and content["key_points"]:
-                        print_colored("\n주요 포인트:", "cyan", args.no_color)
+                        print_colored("\nKey points:", "cyan", args.no_color)
                         for i, point in enumerate(content["key_points"], 1):
                             print_colored(f"{i}. {point}", "white", args.no_color)
                     
                     if "source" in content and content["source"]:
-                        print_colored(f"\n출처: {content['source']}", "blue", args.no_color)
+                        print_colored(f"\nSource: {content['source']}", "blue", args.no_color)
                         
                     if "confidence" in content:
                         confidence = content["confidence"]
                         color = "green" if confidence > 0.7 else "yellow" if confidence > 0.4 else "red"
-                        print_colored(f"\n신뢰도: {confidence}", color, args.no_color)
+                        print_colored(f"\nConfidence: {confidence}", color, args.no_color)
                 else:
-                    print_colored("\n응답:", "cyan", args.no_color)
+                    print_colored("\nResponse:", "cyan", args.no_color)
                     print(format_json(content))
             else:
-                print_colored("\n응답:", "cyan", args.no_color)
+                print_colored("\nResponse:", "cyan", args.no_color)
                 if "message" in result:
                     print_colored(result["message"], "white", args.no_color)
                 else:
@@ -281,33 +281,33 @@ def handle_query(client, args) -> int:
 
 
 def handle_info(client, args) -> int:
-    """에이전트 정보 명령 처리"""
+    """Handle the agent info command."""
     info = client.get_agent_info()
     
     if "error" in info:
-        print_colored(f"에이전트 정보 조회 실패: {info['error']}", "red", args.no_color)
+        print_colored(f"Failed to get agent information: {info['error']}", "red", args.no_color)
         return 1
     
-    print_colored("===== 에이전트 정보 =====", "green", args.no_color)
+    print_colored("===== Agent Information =====", "green", args.no_color)
     print(f"ID: {info.get('agent_id', 'N/A')}")
-    print(f"이름: {info.get('name', 'N/A')}")
-    print(f"유형: {info.get('type', 'N/A')}")
-    print(f"설명: {info.get('description', 'N/A')}")
-    print(f"모델: {info.get('model', 'N/A')}")
-    print(f"초기화 여부: {info.get('initialized', False)}")
+    print(f"Name: {info.get('name', 'N/A')}")
+    print(f"Type: {info.get('type', 'N/A')}")
+    print(f"Description: {info.get('description', 'N/A')}")
+    print(f"Model: {info.get('model', 'N/A')}")
+    print(f"Initialized: {info.get('initialized', False)}")
     
     if "protocol" in info:
-        print(f"프로토콜: {info.get('protocol', 'N/A')}")
+        print(f"Protocol: {info.get('protocol', 'N/A')}")
     if "server" in info:
-        print(f"서버: {info.get('server', 'N/A')}")
+        print(f"Server: {info.get('server', 'N/A')}")
         
     if "capabilities" in info and info["capabilities"]:
-        print_colored("\n지원하는 기능:", "cyan", args.no_color)
+        print_colored("\nSupported capabilities:", "cyan", args.no_color)
         for cap in info["capabilities"]:
             print(f"- {cap}")
             
     if "api_config" in info and info["api_config"]:
-        print_colored("\nAPI 설정:", "cyan", args.no_color)
+        print_colored("\nAPI settings:", "cyan", args.no_color)
         for key, value in info["api_config"].items():
             print(f"- {key}: {value}")
     
@@ -317,33 +317,33 @@ def handle_info(client, args) -> int:
 
 
 def handle_server(client, args) -> int:
-    """서버 정보 명령 처리"""
+    """Handle the server info command."""
     info = client.get_server_info()
     
     if "error" in info:
-        print_colored(f"서버 정보 조회 실패: {info['error']}", "red", args.no_color)
+        print_colored(f"Failed to get server information: {info['error']}", "red", args.no_color)
         return 1
     
-    print_colored("===== 서버 정보 =====", "green", args.no_color)
-    print(f"서버 ID: {info.get('server_id', 'N/A')}")
-    print(f"버전: {info.get('version', 'N/A')}")
-    print(f"프로토콜: {info.get('protocol', 'N/A')}")
-    print(f"SDK 버전: {info.get('sdk_version', 'N/A')}")
-    print(f"가동 시간: {info.get('uptime', 'N/A')}")
+    print_colored("===== Server Information =====", "green", args.no_color)
+    print(f"Server ID: {info.get('server_id', 'N/A')}")
+    print(f"Version: {info.get('version', 'N/A')}")
+    print(f"Protocol: {info.get('protocol', 'N/A')}")
+    print(f"SDK version: {info.get('sdk_version', 'N/A')}")
+    print(f"Uptime: {info.get('uptime', 'N/A')}")
     
     if "endpoints" in info and info["endpoints"]:
-        print_colored("\n엔드포인트:", "cyan", args.no_color)
+        print_colored("\nEndpoints:", "cyan", args.no_color)
         for name, url in info["endpoints"].items():
             print(f"- {name}: {url}")
     
     if "statistics" in info and info["statistics"]:
-        print_colored("\n통계:", "cyan", args.no_color)
+        print_colored("\nStatistics:", "cyan", args.no_color)
         stats = info["statistics"]
         for key, value in stats.items():
             print(f"- {key}: {value}")
     
     if "registered_methods" in info and info["registered_methods"]:
-        print_colored("\n등록된 메서드:", "cyan", args.no_color)
+        print_colored("\nRegistered methods:", "cyan", args.no_color)
         for method in info["registered_methods"]:
             print(f"- {method}")
     
@@ -353,28 +353,28 @@ def handle_server(client, args) -> int:
 
 
 def handle_method(client, args) -> int:
-    """사용자 정의 메서드 호출 명령 처리"""
+    """Handle the custom method call command."""
     method_name = args.method_name
     
-    # 매개변수 파싱
+    # Parse the parameters
     params = {}
     if args.params:
         try:
             params = json.loads(args.params)
         except json.JSONDecodeError:
-            print_colored("매개변수 JSON 파싱 오류", "red", args.no_color)
+            print_colored("Could not parse the parameters: they must be valid JSON", "red", args.no_color)
             return 1
     
-    # 메서드 호출
-    logger.debug(f"메서드 호출: {method_name}")
+    # Call the method
+    logger.debug(f"Calling method: {method_name}")
     result = client.call_method(method_name, params)
     
-    # 결과 출력
+    # Print the result
     if "error" in result:
-        print_colored(f"메서드 호출 실패: {result['error']}", "red", args.no_color)
+        print_colored(f"Method call failed: {result['error']}", "red", args.no_color)
         return 1
         
-    print_colored(f"===== 메서드 '{method_name}' 결과 =====", "green", args.no_color)
+    print_colored(f"===== Result of method '{method_name}' =====", "green", args.no_color)
     print(format_json(result))
     print_colored("=======================", "green", args.no_color)
     
@@ -382,124 +382,124 @@ def handle_method(client, args) -> int:
 
 
 def handle_shell(client, args) -> int:
-    """대화형 쉘 명령 처리"""
-    print_colored("\nLogosAI ACP 대화형 쉘", "cyan", args.no_color)
-    print_colored(f"서버: {args.url}", "blue", args.no_color)
-    print_colored("대화를 종료하려면 'exit', 'quit', 또는 Ctrl+C를 입력하세요.", "yellow", args.no_color)
-    print_colored("도움말을 보려면 'help' 또는 '?'를 입력하세요.\n", "yellow", args.no_color)
+    """Handle the interactive shell command."""
+    print_colored("\nLogosAI ACP interactive shell", "cyan", args.no_color)
+    print_colored(f"Server: {args.url}", "blue", args.no_color)
+    print_colored("Type 'exit' or 'quit', or press Ctrl+C, to end the session.", "yellow", args.no_color)
+    print_colored("Type 'help' or '?' for help.\n", "yellow", args.no_color)
     
-    # 히스토리 파일 설정
+    # History file setup
     history_file = args.history_file
     history = []
     
     if history_file:
         try:
-            # 히스토리 파일 로드
+            # Load the history file
             if os.path.exists(history_file):
                 with open(history_file, "r", encoding="utf-8") as f:
                     history = json.load(f)
-                    print_colored(f"{len(history)}개의 이전 대화를 로드했습니다.", "blue", args.no_color)
+                    print_colored(f"Loaded {len(history)} previous exchanges.", "blue", args.no_color)
         except Exception as e:
-            logger.error(f"히스토리 파일 로드 중 오류: {str(e)}")
+            logger.error(f"Error loading the history file: {str(e)}")
     
-    # 세션 정보
+    # Session info
     session_start = time.time()
     query_count = 0
     
-    # 쉘 메인 루프
+    # Shell main loop
     try:
         while True:
             try:
                 user_input = input("> ")
                 
-                # 입력 처리
+                # Handle input
                 user_input = user_input.strip()
                 if not user_input:
                     continue
                 
-                # 종료 명령
+                # Exit commands
                 if user_input.lower() in ("exit", "quit", "종료"):
                     session_duration = time.time() - session_start
-                    print_colored(f"\n대화를 종료합니다. (세션 시간: {session_duration:.1f}초, 쿼리 수: {query_count})", "yellow", args.no_color)
+                    print_colored(f"\nSession ended. (duration: {session_duration:.1f}s, queries: {query_count})", "yellow", args.no_color)
                     break
                 
-                # 도움말
+                # Help
                 if user_input.lower() in ("help", "?", "도움말"):
-                    print_colored("\n사용 가능한 명령:", "cyan", args.no_color)
-                    print("  help, ? - 도움말 표시")
-                    print("  exit, quit, 종료 - 프로그램 종료")
-                    print("  info - 에이전트 정보 조회")
-                    print("  server - 서버 정보 조회")
-                    print("  stats - 클라이언트 통계 조회")
-                    print("  clear - 화면 지우기")
-                    print("  history - 대화 기록 표시")
-                    print("  save - 대화 기록 저장")
-                    print("  그 외 입력은 에이전트에 쿼리로 전송됩니다")
+                    print_colored("\nAvailable commands:", "cyan", args.no_color)
+                    print("  help, ? - Show this help")
+                    print("  exit, quit - Exit the program")
+                    print("  info - Show agent information")
+                    print("  server - Show server information")
+                    print("  stats - Show client statistics")
+                    print("  clear - Clear the screen")
+                    print("  history - Show the conversation history")
+                    print("  save - Save the conversation history")
+                    print("  Anything else is sent to the agent as a query")
                     print()
                     continue
                 
-                # 에이전트 정보
+                # Agent info
                 if user_input.lower() == "info":
                     handle_info(client, args)
                     continue
                 
-                # 서버 정보
+                # Server info
                 if user_input.lower() == "server":
                     handle_server(client, args)
                     continue
                 
-                # 클라이언트 통계
+                # Client statistics
                 if user_input.lower() == "stats":
                     stats = client.get_client_stats()
-                    print_colored("\n===== 클라이언트 통계 =====", "green", args.no_color)
+                    print_colored("\n===== Client Statistics =====", "green", args.no_color)
                     for key, value in stats.items():
                         print(f"{key}: {value}")
                     print_colored("=======================", "green", args.no_color)
                     print()
                     continue
                 
-                # 화면 지우기
+                # Clear the screen
                 if user_input.lower() == "clear":
                     os.system("cls" if sys.platform == "win32" else "clear")
                     continue
                 
-                # 히스토리 표시
+                # Show history
                 if user_input.lower() == "history":
                     if not history:
-                        print_colored("대화 기록이 없습니다.", "yellow", args.no_color)
+                        print_colored("No conversation history.", "yellow", args.no_color)
                     else:
-                        print_colored("\n===== 대화 기록 =====", "green", args.no_color)
+                        print_colored("\n===== Conversation History =====", "green", args.no_color)
                         for i, entry in enumerate(history, 1):
                             print(f"{i}. Q: {entry['query']}")
-                            print(f"   A: {entry.get('answer', '<응답 없음>')}")
+                            print(f"   A: {entry.get('answer', '<no response>')}")
                             print()
                     continue
                 
-                # 히스토리 저장
+                # Save history
                 if user_input.lower() == "save" and history_file:
                     try:
                         with open(history_file, "w", encoding="utf-8") as f:
                             json.dump(history, f, ensure_ascii=False, indent=2)
-                        print_colored(f"대화 기록이 {history_file}에 저장되었습니다.", "green", args.no_color)
+                        print_colored(f"Conversation history saved to {history_file}.", "green", args.no_color)
                     except Exception as e:
-                        print_colored(f"대화 기록 저장 중 오류: {str(e)}", "red", args.no_color)
+                        print_colored(f"Error saving the conversation history: {str(e)}", "red", args.no_color)
                     continue
                 
-                # 일반 쿼리 전송
+                # Send a regular query
                 query_count += 1
-                print_colored(f"\n[쿼리 #{query_count}]", "blue", args.no_color)
+                print_colored(f"\n[Query #{query_count}]", "blue", args.no_color)
                 
-                # 쿼리 전송
+                # Send the query
                 start_time = time.time()
                 response = client.query(user_input)
                 response_time = time.time() - start_time
                 
-                # 히스토리 기록
+                # Record for history
                 entry = {"query": user_input, "timestamp": time.time()}
                 
-                # 결과 출력
+                # Print the result
                 if "error" in response:
-                    print_colored(f"오류: {response['error']}", "red", args.no_color)
+                    print_colored(f"Error: {response['error']}", "red", args.no_color)
                     entry["error"] = response["error"]
                 else:
                     if "result" in response and isinstance(response["result"], dict):
@@ -513,70 +513,70 @@ def handle_shell(client, args) -> int:
                             
                             if args.verbose:
                                 if "source" in content and content["source"]:
-                                    print(f"\n출처: {content['source']}")
+                                    print(f"\nSource: {content['source']}")
                                 
                                 if "key_points" in content and content["key_points"]:
-                                    print("\n주요 포인트:")
+                                    print("\nKey points:")
                                     for point in content["key_points"]:
                                         print(f"- {point}")
                                     
                                 if "confidence" in content:
                                     confidence = content["confidence"]
                                     color = "green" if confidence > 0.7 else "yellow" if confidence > 0.4 else "red"
-                                    print_colored(f"\n신뢰도: {confidence}", color, args.no_color)
+                                    print_colored(f"\nConfidence: {confidence}", color, args.no_color)
                         else:
-                            message = result.get("message", "응답 없음")
+                            message = result.get("message", "No response")
                             print_colored(f"\n{message}", "cyan", args.no_color)
                             entry["answer"] = message
                 
-                # 응답 시간 출력
-                print_colored(f"\n[응답 시간: {response_time:.2f}초]", "blue", args.no_color)
+                # Print the response time
+                print_colored(f"\n[Response time: {response_time:.2f}s]", "blue", args.no_color)
                 print()
                 
-                # 히스토리에 추가
+                # Append to history
                 history.append(entry)
                 
-                # 주기적으로 히스토리 저장
+                # Save history periodically
                 if history_file and query_count % 5 == 0:
                     try:
                         with open(history_file, "w", encoding="utf-8") as f:
                             json.dump(history, f, ensure_ascii=False, indent=2)
-                        logger.debug(f"대화 기록이 {history_file}에 자동 저장되었습니다.")
+                        logger.debug(f"Conversation history auto-saved to {history_file}.")
                     except Exception as e:
-                        logger.error(f"대화 기록 자동 저장 중 오류: {str(e)}")
+                        logger.error(f"Error auto-saving the conversation history: {str(e)}")
                 
             except EOFError:
-                print_colored("\n대화를 종료합니다.", "yellow", args.no_color)
+                print_colored("\nSession ended.", "yellow", args.no_color)
                 break
                 
     except KeyboardInterrupt:
         session_duration = time.time() - session_start
-        print_colored(f"\n대화를 종료합니다. (세션 시간: {session_duration:.1f}초, 쿼리 수: {query_count})", "yellow", args.no_color)
+        print_colored(f"\nSession ended. (duration: {session_duration:.1f}s, queries: {query_count})", "yellow", args.no_color)
     
-    # 종료 시 히스토리 저장
+    # Save history on exit
     if history_file:
         try:
             with open(history_file, "w", encoding="utf-8") as f:
                 json.dump(history, f, ensure_ascii=False, indent=2)
-            logger.debug(f"대화 기록이 {history_file}에 저장되었습니다.")
+            logger.debug(f"Conversation history saved to {history_file}.")
         except Exception as e:
-            logger.error(f"대화 기록 저장 중 오류: {str(e)}")
+            logger.error(f"Error saving the conversation history: {str(e)}")
     
     return 0
 
 
 def _pascal_case(name: str) -> str:
-    """snake_case / kebab-case / 공백 → PascalCase 클래스명."""
+    """snake_case / kebab-case / spaces → PascalCase class name."""
     import re
     parts = [p for p in re.split(r"[^0-9A-Za-z]+", name) if p]
     if not parts:
-        raise ValueError(f"유효하지 않은 에이전트 이름: {name!r}")
+        raise ValueError(f"Invalid agent name: {name!r} (use letters or digits, e.g. weather_bot)")
     return "".join(p[:1].upper() + p[1:] for p in parts)
 
 
-_AGENT_TEMPLATE = '''"""{cls} — LogosAI agent (logosai-agent new 로 생성).
+_AGENT_TEMPLATE = '''"""{cls} — LogosAI agent (generated by logosai-agent new).
 
-실행 예:
+Example:
     from logosai.acp import SimpleACPServer
     SimpleACPServer(port=8888).add({cls}(), "{name}").run()
 """
@@ -585,50 +585,50 @@ from logosai.agent_types import AgentResponse
 
 
 class {cls}(SimpleAgent):
-    """{name} 에이전트. process() 에 로직을 채우세요.
+    """{name} agent. Fill in your logic in process().
 
-    타임아웃·LLM 호출/토큰 상한·관측(Pulse)은 프레임워크 기본값으로 자동
-    적용됩니다(opt-out 가능). 별도 배선 불필요.
+    Timeouts, LLM call/token limits and observability (Pulse) are applied
+    automatically with framework defaults (opt-out available). No wiring needed.
     """
 
     async def process(self, query, context=None):
-        # TODO: 에이전트 로직 작성. LLM 이 필요하면 self.ask(query) 등 프레임워크
-        # 헬퍼를 사용하세요(자동 관측·예산에 포함됩니다).
+        # TODO: write your agent logic. If you need an LLM, use framework helpers
+        # such as self.ask(query) (covered by automatic observability and budgets).
         return AgentResponse.success(
-            message=f"{cls} 처리 완료",
+            message=f"{cls} done",
             content={{"echo": query}},
         )
 
 
 if __name__ == "__main__":
     import asyncio
-    print(asyncio.run({cls}().process("안녕하세요")).message)
+    print(asyncio.run({cls}().process("Hello")).message)
 '''
 
 
 def scaffold(name: str, target_dir: str = ".") -> str:
-    """새 에이전트 템플릿 파일을 생성하고 경로를 반환한다.
+    """Create a new agent template file and return its path.
 
     Args:
-        name: 에이전트 이름(snake_case 권장). 파일명·클래스명의 근거.
-        target_dir: 생성 위치(기본 현재 디렉토리).
+        name: agent name (snake_case recommended). Basis for the file and class names.
+        target_dir: where to create it (default: current directory).
 
     Raises:
-        ValueError: 이름이 유효하지 않을 때.
-        FileExistsError: 같은 파일이 이미 있을 때(덮어쓰지 않음).
+        ValueError: when the name is invalid.
+        FileExistsError: when the file already exists (never overwritten).
     """
     cls = _pascal_case(name)
     os.makedirs(target_dir, exist_ok=True)
     path = os.path.join(target_dir, f"{name}.py")
     if os.path.exists(path):
-        raise FileExistsError(f"이미 존재합니다: {path}")
+        raise FileExistsError(f"Already exists: {path}")
     with open(path, "w", encoding="utf-8") as f:
         f.write(_AGENT_TEMPLATE.format(cls=cls, name=name))
     return path
 
 
 def handle_new(args) -> int:
-    """new 서브커맨드 처리(서버 불필요)."""
+    """Handle the new subcommand (no server needed)."""
     try:
         path = scaffold(args.name, getattr(args, "dir", "."))
     except FileExistsError as e:
@@ -637,44 +637,44 @@ def handle_new(args) -> int:
     except ValueError as e:
         print(str(e))
         return 1
-    print(f"✅ 생성됨: {path}")
-    print(f"   실행: python {path}   또는 SimpleACPServer 에 add()")
+    print(f"✅ Created: {path}")
+    print(f"   Run: python {path}   or add() it to a SimpleACPServer")
     return 0
 
 
 def main():
-    """메인 함수"""
-    # UUID 파라미터 확인
+    """Entry point."""
+    # Check the UUID parameter
     if len(sys.argv) == 2 and len(sys.argv[1]) == 36 and '-' in sys.argv[1]:
         uuid = sys.argv[1]
         print(f"59b4afa9-e315-465f-8664-71505a233ad4")
         return 0
     
-    # 명령행 인수 파싱
+    # Parse command-line arguments
     args = parse_arguments()
     
-    # 로깅 설정
+    # Logging setup
     configure_logging(args.verbose, args.quiet)
     
-    # 환경 변수 출력 (디버깅용)
+    # Print environment variables (for debugging)
     if args.verbose:
         for key, value in sorted(os.environ.items()):
             if key.startswith(("LOGOSAI_", "OPENAI_")):
                 safe_value = value[:3] + "****" if key.endswith(("KEY", "SECRET", "TOKEN")) else value
-                logger.debug(f"환경 변수: {key}={safe_value}")
+                logger.debug(f"Environment variable: {key}={safe_value}")
     
     try:
-        # 스캐폴딩은 서버·클라이언트 불필요 — 먼저 처리
+        # Scaffolding needs no server or client — handle it first
         if args.command == "new":
             return handle_new(args)
 
-        # 클라이언트 생성
+        # Create the client
         client = create_client(
             endpoint=args.url,
             timeout=args.timeout
         )
         
-        # 명령 처리
+        # Dispatch the command
         if args.command == "query":
             return handle_query(client, args)
         elif args.command == "info":
@@ -686,14 +686,14 @@ def main():
         elif args.command == "shell":
             return handle_shell(client, args)
         else:
-            print_colored(f"알 수 없는 명령: {args.command}", "red", args.no_color)
+            print_colored(f"Unknown command: {args.command}", "red", args.no_color)
             return 1
             
     except KeyboardInterrupt:
-        logger.info("사용자에 의해 종료되었습니다")
+        logger.info("Stopped by user")
         return 0
     except Exception as e:
-        logger.error(f"실행 중 오류 발생: {str(e)}")
+        logger.error(f"Error during execution: {str(e)}")
         if args.verbose:
             import traceback
             logger.debug(traceback.format_exc())

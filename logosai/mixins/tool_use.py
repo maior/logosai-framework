@@ -16,6 +16,12 @@ import logging
 from typing import Dict, Any, Optional, List, TYPE_CHECKING
 
 
+def llm_call_timeout(llm):
+    # 지연 import — 모듈 최상단에서 llm_client 를 부르면 utils/__init__ → agent 순환에 걸린다.
+    from ..utils.llm_client import llm_call_timeout as _t
+    return _t(llm)
+
+
 class ToolUseMixin:
     """도구 등록 및 Tool Use Loop 기능."""
 
@@ -173,7 +179,7 @@ class ToolUseMixin:
             try:
                 response = await asyncio.wait_for(
                     llm.invoke_with_tools(messages, tools=tools),
-                    timeout=15,
+                    timeout=llm_call_timeout(llm),
                 )
             except HarnessBudgetExceeded:
                 raise  # 예산 초과는 '실패한 LLM 호출'이 아니다 — 삼키면 하네스 차단이 정상 답으로 둔갑한다

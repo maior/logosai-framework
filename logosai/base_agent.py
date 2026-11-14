@@ -252,7 +252,7 @@ class ServiceBasedAgent(EnhancedLogosAIAgent):
     
     async def _create_service(self):
         """서비스 인스턴스 생성 (하위 클래스에서 필요시 오버라이드)"""
-        raise NotImplementedError("service_class가 제공되지 않은 경우 _create_service를 구현해야 합니다")
+        raise NotImplementedError("Implement _create_service() when no service_class is given.")
     
     async def _cleanup_resources(self):
         """서비스 정리"""
@@ -294,7 +294,7 @@ class LLMPoweredAgent(ServiceBasedAgent):
     async def _invoke_llm(self, prompt: str, system_prompt: str = None) -> str:
         """LLM 호출 헬퍼 메서드"""
         if not self.llm_client:
-            raise RuntimeError("LLM 클라이언트가 초기화되지 않았습니다")
+            raise RuntimeError("The LLM client is not initialized.")
         
         messages = []
         if system_prompt:
@@ -353,7 +353,7 @@ class APIBasedAgent(ServiceBasedAgent):
     ) -> Dict[str, Any]:
         """API 요청 헬퍼 메서드 (재시도 로직 포함)"""
         if not self.session:
-            raise RuntimeError("API 세션이 초기화되지 않았습니다")
+            raise RuntimeError("The API session is not initialized.")
         
         for attempt in range(retry_count):
             try:

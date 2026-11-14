@@ -84,7 +84,7 @@ async def critique_plan(
         s, e = answer.find("{"), answer.rfind("}") + 1
         verdict = json.loads(answer[s:e]) if s >= 0 and e > s else None
         if not isinstance(verdict, dict):
-            raise ValueError(f"비 JSON 응답: {answer[:120]}")
+            raise ValueError(f"Non-JSON response: {answer[:120]}")
     except Exception as ex:  # 관문 실패는 계획을 막지 않는다 (fail-open)
         logger.warning(f"[PlanCritique] 판정 실패 (fail-open): {ex}")
         return plan_data, {}
@@ -409,8 +409,8 @@ class QueryPlanner:
         response = await self._llm_client.invoke(prompt, max_tokens=self.MAX_TOKENS)
         if (getattr(response, "metadata", None) or {}).get("truncated"):
             raise PlanningError(
-                message=f"계획 응답이 출력 한도({self.MAX_TOKENS} 토큰)에서 잘렸다 — "
-                        f"MAX_TOKENS 를 늘리거나 에이전트 수를 줄여라",
+                message=f"The plan response was cut off at the output limit ({self.MAX_TOKENS} tokens) — "
+                        f"raise MAX_TOKENS or reduce the number of agents",
                 llm_response=getattr(response, "content", "")[:500],
             )
         return getattr(response, "content", str(response))

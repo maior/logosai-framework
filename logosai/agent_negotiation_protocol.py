@@ -131,7 +131,7 @@ class AgentNegotiationProtocol:
         """
         session = self.active_sessions.get(session_id)
         if not session:
-            raise ValueError(f"협상 세션을 찾을 수 없음: {session_id}")
+            raise ValueError(f"Negotiation session not found: {session_id}")
         
         try:
             session.status = NegotiationStatus.IN_PROGRESS

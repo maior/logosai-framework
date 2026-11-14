@@ -10,8 +10,12 @@
 LogosAI is a Python framework for building, orchestrating, and evolving AI agents. Create a single agent with minimal code, or build a multi-agent system where agents collaborate, debate, learn from each other, and improve themselves autonomously — with full observability via LogosPulse.
 
 ```bash
-pip install logosai
+pip install "logosai[llm]"        # framework + OpenAI, Anthropic and Gemini SDKs
+export GOOGLE_API_KEY=...         # default provider is Gemini — https://aistudio.google.com/apikey
 ```
+
+No Google key? Use what you have: `export LOGOSAI_LLM_PROVIDER=openai` (or `anthropic`, `ollama`, …) and the matching key.
+Runnable scripts for everything below are in [`samples/`](samples/).
 
 > **Writing code with an LLM?** Give it the bundled guide: `python -m logosai.guide`
 > (source: [`logosai/llms.txt`](logosai/llms.txt)). Every example in it is executed by the test suite.
@@ -66,6 +70,7 @@ asyncio.run(main())
 ### 2. Build an Agent (4 Lines)
 
 ```python
+import asyncio
 from logosai import agent, AgentResponse
 
 @agent(name="Joke Agent", description="Tells jokes about any topic")
@@ -73,8 +78,12 @@ async def joke_agent(query, context=None, llm=None):
     response = await llm.invoke(f"Tell a short joke about: {query}")
     return AgentResponse.success(content={"answer": response.content})
 
-instance = joke_agent()                  # @agent returns a factory — create an instance
-result = await instance.process("cats")
+async def main():
+    instance = joke_agent()              # @agent returns a factory — create an instance
+    result = await instance.process("cats")
+    print(result.content["answer"])
+
+asyncio.run(main())
 ```
 
 ### 3. Build an Agent (Class-Based)
@@ -158,13 +167,15 @@ non-interactive `codex exec` use `--approve-for-me`.
 ### 6. LLM Client (Multi-Provider)
 
 ```python
+import asyncio
 from logosai import LLMClient
 
-client = LLMClient(provider="google", model="gemini-2.5-flash-lite")
-await client.initialize()
+async def main():
+    client = LLMClient(provider="google", model="gemini-2.5-flash-lite")
+    response = await client.invoke("Explain async/await in Python")   # initializes on first use
+    print(response.content)
 
-response = await client.invoke("Explain async/await in Python")
-print(response.content)
+asyncio.run(main())
 ```
 
 Supported: `openai`, `anthropic`, `google` (Gemini), `ollama`
@@ -172,9 +183,9 @@ Supported: `openai`, `anthropic`, `google` (Gemini), `ollama`
 ## Installation
 
 ```bash
-pip install logosai          # Core framework
-pip install logosai[llm]     # + LLM providers (OpenAI, Anthropic, Gemini)
-pip install logosai[all]     # + All optional dependencies
+pip install "logosai[llm]"   # Framework + LLM providers (OpenAI, Anthropic, Gemini) — start here
+pip install logosai          # Core only — bring your own provider SDK (e.g. `pip install openai`)
+pip install "logosai[all]"   # + All optional dependencies
 ```
 
 ## Features
@@ -309,7 +320,14 @@ Generate professional documents through natural language:
 
 ### Observability — LogosPulse
 
-OpenTelemetry-style tracing and metrics for every agent execution:
+OpenTelemetry-style tracing and metrics for every agent execution. **Opt-in** — nothing is sent
+(and nothing is written to `~/.logosai/`) until you point the SDK at a LogosPulse server:
+
+```bash
+export LOGOS_PULSE_ENABLED=1                      # send to http://localhost:8095
+export LOGOS_PULSE_URL=http://pulse.internal:8095 # or name the server (this alone enables sending)
+# or, per machine: ~/.logosai/config.json  →  {"pulse": {"enabled": true}}
+```
 
 ```
 Root Span (agent.process)
@@ -320,7 +338,7 @@ Root Span (agent.process)
 ```python
 from logosai.utils import pulse_client as pulse
 
-# Endpoint: LOGOS_PULSE_URL (default http://localhost:8095)
+# Requires the opt-in above. Endpoint: LOGOS_PULSE_URL (default http://localhost:8095)
 # Spans from TraceSpan are sent automatically — call these for your own records.
 # Failed execution/LLM-call sends are spooled to ~/.logosai/pulse_spool.jsonl
 # and retried later (spans are not — they are not idempotent yet).

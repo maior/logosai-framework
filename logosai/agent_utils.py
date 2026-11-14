@@ -215,7 +215,7 @@ class APIClient:
     ) -> Union[Dict[str, Any], List[Any]]:
         """API 요청 실행"""
         if not self.session:
-            raise RuntimeError("APIClient를 async with 문과 함께 사용하세요")
+            raise RuntimeError("Use APIClient inside an `async with` block.")
         
         url = f"{self.base_url}{endpoint}" if self.base_url else endpoint
         

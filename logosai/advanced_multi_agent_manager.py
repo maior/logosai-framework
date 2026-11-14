@@ -431,7 +431,7 @@ class AdvancedMultiAgentManager:
             # 호출 가능한 객체
             return await agent(user_request)
         else:
-            raise ValueError(f"에이전트 {agent_id}의 실행 방법을 알 수 없습니다.")
+            raise ValueError(f"Do not know how to run agent {agent_id}.")
     
     async def _execute_handoff(self, negotiation_result: Dict[str, Any],
                              user_request: str, context: Dict[str, Any]) -> Any:

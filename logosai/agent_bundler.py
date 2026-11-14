@@ -69,11 +69,11 @@ class BundleConfig:
                 return False
         elif self.bundle_type == BundleType.SELF_HOSTED:
             if not self.api_endpoint:
-                logger.error("원격 접속 방식에는 api_endpoint가 필수입니다.")
+                logger.error("api_endpoint is required for a remote-access bundle.")
                 return False
         elif self.bundle_type == BundleType.LLM_INTEGRATION:
             if not self.llm_provider or not self.llm_model:
-                logger.error("LLM 통합 방식에는 llm_provider와 llm_model이 필수입니다.")
+                logger.error("llm_provider and llm_model are required for an LLM-integration bundle.")
                 return False
                 
         return True
@@ -154,10 +154,10 @@ class AgentBundler:
             생성된 번들 파일 경로
         """
         if not self.config.validate():
-            raise ValueError("번들 설정이 유효하지 않습니다.")
+            raise ValueError("Invalid bundle configuration.")
             
         if not os.path.exists(source_dir):
-            raise ValueError(f"소스 디렉토리가 존재하지 않습니다: {source_dir}")
+            raise ValueError(f"Source directory does not exist: {source_dir}")
             
         # 임시 디렉토리 생성
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -207,10 +207,10 @@ class AgentBundler:
             생성된 번들 파일 경로
         """
         if not self.config.validate():
-            raise ValueError("번들 설정이 유효하지 않습니다.")
+            raise ValueError("Invalid bundle configuration.")
             
         if not self.config.api_endpoint:
-            raise ValueError("API 엔드포인트가 지정되지 않았습니다.")
+            raise ValueError("No API endpoint was given.")
             
         # 임시 디렉토리 생성
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -255,10 +255,10 @@ class AgentBundler:
             생성된 번들 파일 경로
         """
         if not self.config.validate():
-            raise ValueError("번들 설정이 유효하지 않습니다.")
+            raise ValueError("Invalid bundle configuration.")
             
         if not self.config.llm_provider or not self.config.llm_model:
-            raise ValueError("LLM 제공자와 모델이 지정되지 않았습니다.")
+            raise ValueError("No LLM provider and model were given.")
             
         # 임시 디렉토리 생성
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -623,15 +623,15 @@ def create_agent_bundle(
     # 번들 유형에 따라 처리
     if bundle_type == BundleType.MANAGED_SOURCE:
         if not source_dir:
-            raise ValueError("소스코드 방식에는 source_dir가 필수입니다.")
+            raise ValueError("source_dir is required for a source-code bundle.")
         return bundler.create_managed_bundle(source_dir, output_path)
     elif bundle_type == BundleType.SELF_HOSTED:
         if not api_endpoint:
-            raise ValueError("원격 접속 방식에는 api_endpoint가 필수입니다.")
+            raise ValueError("api_endpoint is required for a remote-access bundle.")
         return bundler.create_self_hosted_bundle(output_path)
     elif bundle_type == BundleType.LLM_INTEGRATION:
         if not llm_provider or not llm_model:
-            raise ValueError("LLM 통합 방식에는 llm_provider와 llm_model이 필수입니다.")
+            raise ValueError("llm_provider and llm_model are required for an LLM-integration bundle.")
         return bundler.create_llm_integration_bundle(output_path)
     else:
-        raise ValueError(f"지원되지 않는 번들 유형: {bundle_type}") 
+        raise ValueError(f"Unsupported bundle type: {bundle_type}") 

@@ -151,7 +151,7 @@ class ResultBasedAgentSelector:
             elif mode == SelectionMode.AUTO:
                 result = await self._execute_auto_selection(query, context, available_agents)
             else:
-                raise ValueError(f"지원하지 않는 선택 모드: {mode}")
+                raise ValueError(f"Unsupported selection mode: {mode}")
             
             # 통계 업데이트
             self._update_selection_stats(result, mode, time.time() - start_time)
@@ -179,7 +179,7 @@ class ResultBasedAgentSelector:
                                            available_agents: List[str]) -> SelectionResult:
         """기존 방식 선택 실행"""
         if not self.traditional_selector:
-            raise ValueError("기존 선택기가 설정되지 않았습니다")
+            raise ValueError("No legacy selector is configured.")
         
         # 기존 선택기 호출 (구현에 따라 조정 필요)
         selected_agent_id, agent_instance = await self.traditional_selector.select_agent(query, context)
@@ -220,7 +220,7 @@ class ResultBasedAgentSelector:
         )
         
         if not trial_result:
-            raise ValueError("모든 에이전트 시도 실패")
+            raise ValueError("Every agent attempt failed.")
         
         return SelectionResult(
             selected_agent_id=trial_result.agent_id,
@@ -312,7 +312,7 @@ class ResultBasedAgentSelector:
             result.metadata["phase"] = "traditional_fallback"
             return result
         
-        raise ValueError("하이브리드 선택 실패")
+        raise ValueError("Hybrid selection failed.")
     
     async def _execute_auto_selection(self, query: str, context: Dict[str, Any],
                                     available_agents: List[str]) -> SelectionResult:

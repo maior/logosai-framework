@@ -71,7 +71,7 @@ class WorkflowOrchestrator:
             WorkflowResult: 실행 결과
         """
         if not self.agent_executor:
-            raise RuntimeError("agent_executor가 설정되지 않았습니다")
+            raise RuntimeError("agent_executor is not set.")
 
         start_time = time.time()
         self._task_results.clear()
@@ -555,7 +555,7 @@ class WorkflowEngine:
                 return getattr(response, "content", str(response))
             return invoke
         raise TypeError(
-            "llm 은 async prompt -> str 함수이거나 async invoke(prompt) 를 가진 객체여야 한다")
+            "llm must be an async `prompt -> str` function or an object with an async invoke(prompt).")
 
     def set_agent_executor(
         self,

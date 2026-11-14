@@ -77,7 +77,7 @@ class AgentMarket:
                     headers["Authorization"] = f"Bearer {self.api_key}"
                 self._session = aiohttp.ClientSession(headers=headers)
             except ImportError:
-                raise ImportError("aiohttp 라이브러리를 설치해야 합니다: pip install aiohttp")
+                raise ImportError("aiohttp is required: pip install aiohttp")
         return self._session
     
     async def close(self):

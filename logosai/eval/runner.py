@@ -86,7 +86,7 @@ class GoldenRunner:
 
     def __init__(self, judge: JudgeFn):
         if not callable(judge):
-            raise TypeError("judge 는 async callable 이어야 합니다")
+            raise TypeError("judge must be an async callable.")
         self.judge = judge
 
     async def run(self, agent, cases: List[GoldenCase]) -> EvalReport:

@@ -461,7 +461,7 @@ class LLMWorkflowOrchestrator:
             data = json.loads(content_clean)
         except json.JSONDecodeError as e:
             logger.warning(f"JSON 파싱 실패: {e}")
-            raise ValueError(f"LLM 응답 파싱 실패: {e}")
+            raise ValueError(f"Could not parse the LLM response: {e}")
 
         # 쿼리 분석 파싱
         query_analysis = data.get("query_analysis", {})

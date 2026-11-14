@@ -82,7 +82,7 @@ class ACPGateway:
         """HTTP 세션이 초기화되었는지 확인"""
         if self._session is None:
             if not AIOHTTP_AVAILABLE:
-                raise ImportError("aiohttp 라이브러리를 설치해야 합니다: pip install aiohttp")
+                raise ImportError("aiohttp is required: pip install aiohttp")
                 
             headers = {}
             if self.api_key:
@@ -354,7 +354,7 @@ class ACPGateway:
             성공 여부
         """
         if not AIOHTTP_AVAILABLE:
-            logger.error("aiohttp 라이브러리를 설치해야 합니다: pip install aiohttp")
+            logger.error("aiohttp is required: pip install aiohttp")
             return False
         
         if self.is_running:

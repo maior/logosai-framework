@@ -182,7 +182,7 @@ class AgentRouter:
                         logger.info(f"모듈 로드 성공 (방법 3): {adjusted_module_path}")
                     except Exception as adjusted_load_error:
                         logger.error(f"모듈 로드 실패 (방법 3): {adjusted_load_error}")
-                        raise Exception(f"모든 모듈 로드 방법 실패: {str(e)}, {str(direct_load_error)}, {str(adjusted_load_error)}")
+                        raise Exception(f"Every module-loading method failed: {str(e)}, {str(direct_load_error)}, {str(adjusted_load_error)}")
             
             # 에이전트 클래스 찾기
             agent_class = None

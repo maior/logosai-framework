@@ -1,21 +1,21 @@
-"""logosai mcp — ACP 서버를 MCP 클라이언트(Claude Code · Codex 등)에 잇는 stdio 브리지.
+"""logosai mcp — stdio bridge connecting an ACP server to MCP clients (Claude Code, Codex, etc.).
 
     claude mcp add logosai -- logosai mcp --acp http://localhost:8888
     codex  mcp add logosai -- logosai mcp --acp http://localhost:8888
 
-브리지는 **ACP 프로토콜로 말한다** — 도구 목록은 JSON-RPC `list_agents`, 실행은
-`POST /stream` 의 마지막 complete/error 이벤트. 그래서 서버에 /mcp 를 켜지 않아도
-Logos ACP 와 `logosai serve`(SimpleACPServer) 양쪽에 붙는다. MCP 는 바깥으로 난 문이고,
-에이전트의 의미(선택·실행·결과 봉투)는 ACP 서버가 정한다.
+The bridge **speaks the ACP protocol** — the tool list is JSON-RPC `list_agents`, and a run is
+the last complete/error event of `POST /stream`. So without enabling /mcp on the server it
+attaches to both Logos ACP and `logosai serve` (SimpleACPServer). MCP is the door to the outside;
+agent semantics (selection, execution, result envelope) are decided by the ACP server.
 
-설계 결정
-  · router 모드(기본): `logosai_agents` + `logosai_ask` 두 도구. 에이전트 수만큼 도구를
-    펼치면 MCP 클라이언트의 컨텍스트를 도구 설명이 먹는다. `direct` 는 에이전트별 도구.
-  · 허용 목록(--agents)은 실행 **전에** 거른다. 목록이 있으면 router 도 agent_id 를
-    요구한다 — 서버가 목록 밖 에이전트를 고를 수 있기 때문이다.
-  · 토큰은 환경변수 LOGOSAI_ACP_TOKEN 에서만 — 명령 인자는 클라이언트 설정 파일에 평문으로 남는다.
-  · 실패 판정은 SDK 정본 `agent_outcome.failure_reason()` 하나.
-  · stdout 은 프로토콜 전용(한 줄에 한 메시지), 로그는 stderr.
+Design decisions
+  · router mode (default): two tools, `logosai_agents` + `logosai_ask`. Expanding one tool per
+    agent lets tool descriptions eat the MCP client's context. `direct` is one tool per agent.
+  · The allowlist (--agents) is enforced **before** execution. With a list, router also requires
+    agent_id — otherwise the server could pick an agent outside the list.
+  · The token comes only from the LOGOSAI_ACP_TOKEN env var — command arguments sit in the client's config file in plaintext.
+  · Failure is judged by the single SDK source of truth, `agent_outcome.failure_reason()`.
+  · stdout is protocol-only (one message per line); logs go to stderr.
 """
 from __future__ import annotations
 
@@ -38,16 +38,16 @@ class AcpTransport(Protocol):
     async def run(self, query: str, agent_id: str = "") -> Dict[str, Any]: ...
 
 
-# ── 전송 계층 ─────────────────────────────────────────────────────────
+# ── Transport layer ─────────────────────────────────────────────────────────
 
 def auth_headers(token: str) -> Dict[str, str]:
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
 def parse_sse_outcome(raw: str) -> Dict[str, Any]:
-    """SSE 본문 → {ok, result, error}. 마지막 complete/error 이벤트가 결과다.
+    """SSE body → {ok, result, error}. The last complete/error event is the result.
 
-    끝맺음(complete/error)이 없으면 성공이 아니다 — 끊긴 스트림을 성공으로 적지 않는다.
+    No terminator (complete/error) means not a success — a cut-off stream is never recorded as success.
     """
     outcome: Optional[Dict[str, Any]] = None
     for block in raw.replace("\r\n", "\n").split("\n\n"):
@@ -78,11 +78,11 @@ def parse_sse_outcome(raw: str) -> Dict[str, Any]:
             body = data.get("result", data) if isinstance(data, dict) else data
             outcome = {"ok": True, "result": body, "error": ""}
     return outcome or {"ok": False, "result": None,
-                       "error": "스트림이 complete 없이 끝났다 (결과를 알 수 없음)"}
+                       "error": "Stream ended without a complete event (result unknown)"}
 
 
 class HttpAcpTransport:
-    """ACP 서버(Logos ACP · logosai serve)와 HTTP 로 말한다."""
+    """Talks HTTP to an ACP server (Logos ACP or logosai serve)."""
 
     def __init__(self, base_url: str, token: str = "", timeout: float = 300.0):
         self.base_url = base_url.rstrip("/")
@@ -119,13 +119,13 @@ class HttpAcpTransport:
                     if r.status != 200:
                         return {"ok": False, "result": None, "error": f"HTTP {r.status}: {raw[:300]}"}
         except asyncio.TimeoutError:
-            return {"ok": False, "result": None, "error": f"{self.timeout:.0f}초 안에 끝나지 않았다"}
-        except Exception as e:                       # 연결 실패도 도구 오류로 돌려준다
+            return {"ok": False, "result": None, "error": f"Did not finish within {self.timeout:.0f}s"}
+        except Exception as e:                       # connection failures are returned as tool errors too
             return {"ok": False, "result": None, "error": f"{type(e).__name__}: {e}"}
         return parse_sse_outcome(raw)
 
 
-# ── MCP 브리지 ────────────────────────────────────────────────────────
+# ── MCP bridge ────────────────────────────────────────────────────────
 
 def _tool_name(agent_id: str) -> str:
     name = _SANITIZE.sub("_", agent_id).strip("_")[:64]
@@ -158,7 +158,7 @@ class McpBridge:
     def __init__(self, transport: AcpTransport, mode: str = "router",
                  allow: Optional[Iterable[str]] = None):
         if mode not in ("router", "direct"):
-            raise ValueError(f"mode 는 router|direct: {mode}")
+            raise ValueError(f"mode must be router|direct: {mode}")
         self.transport = transport
         self.mode = mode
         self.allow = [a for a in (allow or []) if a] or None
@@ -173,7 +173,7 @@ class McpBridge:
     async def handle(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         method = msg.get("method", "")
         req_id = msg.get("id")
-        if "id" not in msg:                  # 알림 — 응답하지 않는다
+        if "id" not in msg:                  # notification — no response
             return None
         params = msg.get("params") or {}
         try:
@@ -190,21 +190,21 @@ class McpBridge:
             if method == "tools/call":
                 return await self._call(req_id, params)
             return _err(req_id, -32601, f"Method not found: {method}")
-        except Exception as e:               # 서버 연결 실패 등 — 클라이언트를 죽이지 않는다
+        except Exception as e:               # e.g. server connection failure — do not kill the client
             return _err(req_id, -32603, f"{type(e).__name__}: {e}")
 
     async def _list_tools(self) -> List[Dict[str, Any]]:
         if self.mode == "router":
-            hint = f" 허용된 에이전트: {', '.join(self.allow)}." if self.allow else ""
+            hint = f" Allowed agents: {', '.join(self.allow)}." if self.allow else ""
             return [
                 {"name": "logosai_agents",
-                 "description": "LogosAI 에이전트 목록(id·설명)을 돌려준다. logosai_ask 의 agent_id 를 고를 때 쓴다.",
+                 "description": "Lists the LogosAI agents (id and description). Use it to pick an agent_id for logosai_ask.",
                  "inputSchema": {"type": "object", "properties": {}}},
                 {"name": "logosai_ask",
-                 "description": "LogosAI 에이전트에게 질의한다. agent_id 를 생략하면 서버가 적합한 에이전트를 고른다." + hint,
+                 "description": "Asks a LogosAI agent. If agent_id is omitted, the server picks a suitable agent." + hint,
                  "inputSchema": {"type": "object", "required": ["query"], "properties": {
-                     "query": {"type": "string", "description": "에이전트에게 보낼 요청(자연어)"},
-                     "agent_id": {"type": "string", "description": "실행할 에이전트 id (logosai_agents 참고)"}}}},
+                     "query": {"type": "string", "description": "Request to send to the agent (natural language)"},
+                     "agent_id": {"type": "string", "description": "Id of the agent to run (see logosai_agents)"}}}},
             ]
         tools = []
         for a in await self._agents():
@@ -222,7 +222,7 @@ class McpBridge:
             agents = await self._agents()
             lines = [f"- {a.get('agent_id') or a.get('id')}: {a.get('description') or a.get('name') or ''}".rstrip()
                      for a in agents]
-            return _ok(req_id, _tool_result("\n".join(lines) or "(에이전트 없음)", False,
+            return _ok(req_id, _tool_result("\n".join(lines) or "(no agents)", False,
                                             {"agents": agents}))
         if self.mode == "router" and name == "logosai_ask":
             agent_id = (args.get("agent_id") or "").strip()
@@ -237,16 +237,16 @@ class McpBridge:
 
         query = (args.get("query") or "").strip()
         if not query:
-            return _ok(req_id, _tool_result("query 가 비어 있다.", True))
+            return _ok(req_id, _tool_result("query is empty. Provide a non-empty query.", True))
         if self.allow is not None and not agent_id:
             return _ok(req_id, _tool_result(
-                f"허용 목록이 있으므로 agent_id 를 지정해야 한다: {', '.join(self.allow)}", True))
+                f"An allowlist is set, so agent_id is required. Choose one of: {', '.join(self.allow)}", True))
         if agent_id and not self._allowed(agent_id):
-            return _ok(req_id, _tool_result(f"허용되지 않은 에이전트: {agent_id}", True))
+            return _ok(req_id, _tool_result(f"Agent not allowed: {agent_id}", True))
 
         outcome = await self.transport.run(query, agent_id)
         if not outcome.get("ok"):
-            return _ok(req_id, _tool_result(outcome.get("error") or "실행 실패", True))
+            return _ok(req_id, _tool_result(outcome.get("error") or "Execution failed", True))
         result = outcome.get("result")
         reason = failure_reason(result)
         if reason:
@@ -266,7 +266,7 @@ def _err(req_id, code: int, message: str) -> Dict[str, Any]:
 # ── stdio ─────────────────────────────────────────────────────────────
 
 async def serve_lines(bridge: McpBridge, lines: Iterable[str], out) -> None:
-    """줄 단위 JSON-RPC 처리 (테스트·serve_stdio 공용). 응답은 한 줄에 하나."""
+    """Line-based JSON-RPC handling (shared by tests and serve_stdio). One response per line."""
     for line in lines:
         line = line.strip()
         if not line:
@@ -288,7 +288,7 @@ async def serve_stdio(bridge: McpBridge) -> None:
     def _lines():
         return iter(sys.stdin.readline, "")
 
-    # stdin 은 블로킹이라 읽기는 스레드에서, 처리는 이 루프에서 한 줄씩
+    # stdin is blocking, so read in a thread and handle one line at a time in this loop
     it = _lines()
     while True:
         line = await loop.run_in_executor(None, lambda: next(it, None))

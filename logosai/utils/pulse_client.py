@@ -24,7 +24,33 @@ from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
-PULSE_URL = os.getenv("LOGOS_PULSE_URL", "http://localhost:8095")
+# Opt-in (2026-11-13). Until now every process that imported logosai posted to localhost:8095 and
+# spooled failures into the home directory — fine on the Logos platform, a surprise for anyone who
+# just ran `pip install logosai`. Sending now needs one explicit signal:
+#   LOGOS_PULSE_ENABLED=1 · LOGOS_PULSE_URL=<url> · ~/.logosai/config.json {"pulse": {"enabled": true}}
+# The Logos services get it from the config file / scripts/services.sh. See pulse_enabled().
+_CONFIG_PATH = os.path.expanduser("~/.logosai/config.json")
+_config_cache: Dict[str, Any] = {"key": None, "pulse": {}}
+
+
+def _pulse_config() -> Dict[str, Any]:
+    """The `pulse` section of the user config — {} when absent or unreadable. Cached by mtime."""
+    try:
+        key = (_CONFIG_PATH, os.stat(_CONFIG_PATH).st_mtime_ns)
+    except OSError:
+        return {}
+    if _config_cache["key"] != key:
+        section: Any = {}
+        try:
+            with open(_CONFIG_PATH, encoding="utf-8") as f:
+                section = json.load(f).get("pulse") or {}
+        except Exception:
+            section = {}
+        _config_cache.update(key=key, pulse=section if isinstance(section, dict) else {})
+    return _config_cache["pulse"]
+
+
+PULSE_URL = os.getenv("LOGOS_PULSE_URL") or _pulse_config().get("url") or "http://localhost:8095"
 _TIMEOUT = 2  # seconds
 
 # 전송 결과 누적 (2026-07-18)
@@ -57,8 +83,8 @@ _replaying = False
 
 
 def get_pulse_stats() -> Dict[str, Any]:
-    """전송 누적 통계 (점검용)."""
-    return dict(_stats)
+    """전송 누적 통계 (점검용). `enabled` — 지금 이 프로세스가 실제로 보내는 상태인가."""
+    return {**_stats, "enabled": not _sending_blocked()}
 
 
 def _spool_append(endpoint: str, data: dict) -> None:
@@ -139,6 +165,16 @@ def _under_test() -> bool:
     return "PYTEST_CURRENT_TEST" in os.environ or "pytest" in sys.modules
 
 
+def pulse_enabled() -> bool:
+    """Has this machine opted in to sending?  Env beats the config file, in both directions."""
+    flag = os.environ.get("LOGOS_PULSE_ENABLED")
+    if flag is not None and flag.strip():
+        return _truthy("LOGOS_PULSE_ENABLED")       # an explicit "false" turns a config opt-in off
+    if os.environ.get("LOGOS_PULSE_URL", "").strip():
+        return True                                  # naming a server is asking to use it
+    return _pulse_config().get("enabled") is True
+
+
 def _sending_blocked() -> bool:
     """전송을 막아야 하는가.
 
@@ -146,9 +182,10 @@ def _sending_blocked() -> bool:
     """
     if _truthy("LOGOS_PULSE_DISABLED"):
         return True
-    if _under_test() and not _truthy("LOGOSAI_PULSE_ALLOW_IN_TESTS"):
-        return True
-    return False
+    if _under_test():
+        # 시험 안에서는 시험 전용 스위치만 본다 — 개발자 기기의 opt-in 이 시험을 운영 DB 로 흘려보내면 안 된다.
+        return not _truthy("LOGOSAI_PULSE_ALLOW_IN_TESTS")
+    return not pulse_enabled()
 
 
 def _record_failure(reason: str) -> None:

@@ -119,7 +119,7 @@ async def test_planner_asks_for_the_same_output_budget_as_the_logos_planner():
 
 async def test_planner_names_truncation_instead_of_a_json_error():
     from logosai.orchestration.exceptions import PlanningError
-    with pytest.raises(PlanningError, match="잘렸"):
+    with pytest.raises(PlanningError, match="cut off at the output limit"):
         await _planner(_FakeClient('{"workflow_strategy": "seq', truncated=True)).create_plan("x")
 
 

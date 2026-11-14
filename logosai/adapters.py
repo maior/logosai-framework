@@ -76,7 +76,7 @@ class LegacyAdapter:
     def convert_to_logos_agent_config(old_config) -> AgentConfig:
         """기존 에이전트 설정을 LogosAI AgentConfig로 변환"""
         if not LEGACY_MODULES_AVAILABLE:
-            raise ImportError("기존 에이전트 모듈을 가져올 수 없습니다.")
+            raise ImportError("Could not import the legacy agent module.")
         
         # 에이전트 유형 변환
         if hasattr(old_config, 'agent_type') and hasattr(old_config.agent_type, 'value'):
@@ -112,7 +112,7 @@ class LegacyAdapter:
     def convert_to_logos_response(old_response) -> AgentResponse:
         """기존 에이전트 응답을 LogosAI AgentResponse로 변환"""
         if not LEGACY_MODULES_AVAILABLE:
-            raise ImportError("기존 에이전트 모듈을 가져올 수 없습니다.")
+            raise ImportError("Could not import the legacy agent module.")
             
         if hasattr(old_response, 'type') and hasattr(old_response.type, 'value'):
             response_type = LegacyAdapter.convert_response_type(old_response.type.value)
@@ -218,7 +218,7 @@ class LogosToLegacyAdapter:
     def convert_to_legacy_agent_config(logos_config) -> 'OldAgentConfig':
         """LogosAI AgentConfig를 기존 에이전트 설정으로 변환"""
         if not LEGACY_MODULES_AVAILABLE:
-            raise ImportError("기존 에이전트 모듈을 가져올 수 없습니다.")
+            raise ImportError("Could not import the legacy agent module.")
         
         from agents.base_agent import AgentType as OldAgentType
         
@@ -252,7 +252,7 @@ class LogosToLegacyAdapter:
     def convert_to_legacy_response(logos_response) -> 'AgentTemplate.AgentResponse':
         """LogosAI AgentResponse를 기존 에이전트 응답으로 변환"""
         if not LEGACY_MODULES_AVAILABLE:
-            raise ImportError("기존 에이전트 모듈을 가져올 수 없습니다.")
+            raise ImportError("Could not import the legacy agent module.")
             
         from agents.agent_template import AgentResponse as OldAgentResponse
         from agents.agent_template import AgentResponseType as OldAgentResponseType
@@ -296,7 +296,7 @@ class LogosAgentWrapper(AgentTemplate if LEGACY_MODULES_AVAILABLE else object):
             logos_agent: LogosAI 에이전트 인스턴스
         """
         if not LEGACY_MODULES_AVAILABLE:
-            raise ImportError("기존 에이전트 모듈을 가져올 수 없습니다.")
+            raise ImportError("Could not import the legacy agent module.")
             
         # LogosAI 에이전트 저장
         self.logos_agent = logos_agent
@@ -340,5 +340,5 @@ def wrap_legacy_agent(legacy_agent) -> LogosAIAgent:
 def wrap_logos_agent(logos_agent: LogosAIAgent):
     """LogosAI 에이전트를 기존 에이전트로 래핑"""
     if not LEGACY_MODULES_AVAILABLE:
-        raise ImportError("기존 에이전트 모듈을 가져올 수 없습니다.")
+        raise ImportError("Could not import the legacy agent module.")
     return LogosAgentWrapper(logos_agent) 

@@ -29,7 +29,7 @@ def load_golden(path: str) -> List[GoldenCase]:
     with open(path, "r", encoding="utf-8") as f:
         raw = json.load(f)
     if not isinstance(raw, list):
-        raise ValueError("golden dataset 은 케이스 리스트여야 합니다")
+        raise ValueError("A golden dataset must be a list of cases.")
     cases: List[GoldenCase] = []
     for i, item in enumerate(raw):
         cases.append(GoldenCase(

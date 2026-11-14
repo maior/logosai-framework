@@ -59,6 +59,8 @@ def _load_config() -> Dict[str, Any]:
                 config["max_tokens"] = llm_section["max_tokens"]
             if llm_section.get("base_url"):
                 config["base_url"] = llm_section["base_url"]
+            if llm_section.get("num_ctx"):
+                config["num_ctx"] = llm_section["num_ctx"]
             if isinstance(llm_section.get("providers"), dict):
                 config["providers"] = llm_section["providers"]
         except Exception:
@@ -80,6 +82,12 @@ def _load_config() -> Dict[str, Any]:
     env_base_url = os.environ.get("LOGOSAI_LLM_BASE_URL")
     if env_base_url:
         config["base_url"] = env_base_url
+    env_num_ctx = os.environ.get("LOGOSAI_LLM_NUM_CTX")
+    if env_num_ctx:
+        try:
+            config["num_ctx"] = int(env_num_ctx)
+        except ValueError:
+            pass
 
     _cache = config
     return config
@@ -98,6 +106,16 @@ def get_default_model() -> str:
 def get_base_url():
     """Get on-prem OpenAI-호환 endpoint base_url (없으면 None)."""
     return _load_config().get("base_url")
+
+
+def get_num_ctx():
+    """온-프렘 서버의 컨텍스트 크기(토큰) — Ollama 는 요청마다 받지 않으면 기본값(16k)을 넘는 입력 앞부분을 말없이 자른다.
+    없으면 None (보내지 않는다)."""
+    v = _load_config().get("num_ctx")
+    try:
+        return int(v) if v else None
+    except (TypeError, ValueError):
+        return None
 
 
 def get_extra_providers() -> Dict[str, Any]:

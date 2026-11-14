@@ -156,7 +156,7 @@ class MultiAgentTrialManager:
             candidates = self._select_candidates(candidate_agents, query, context)
             
             if not candidates:
-                raise ValueError("사용 가능한 에이전트가 없습니다")
+                raise ValueError("No agents are available.")
             
             # 전략에 따른 실행
             if session.strategy == TrialStrategy.FAST_FIRST:
@@ -330,7 +330,7 @@ class MultiAgentTrialManager:
             if hasattr(candidate.agent_instance, 'process'):
                 agent_result = await candidate.agent_instance.process(session.query, session.context)
             else:
-                raise ValueError(f"에이전트 {candidate.agent_id}에 process 메서드가 없습니다")
+                raise ValueError(f"Agent {candidate.agent_id} has no process() method.")
             
             execution_time = time.time() - start_time
             

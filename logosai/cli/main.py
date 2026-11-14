@@ -134,9 +134,9 @@ def cmd_agents(args):
 
 
 def cmd_mcp(args):
-    """ACP 서버를 MCP stdio 서버로 노출한다 (Claude Code · Codex 등에서 `mcp add`)."""
+    """Expose an ACP server as an MCP stdio server (`mcp add` from Claude Code, Codex, etc.)."""
     from logosai.mcp_bridge import HttpAcpTransport, McpBridge, serve_stdio
-    token = os.environ.get("LOGOSAI_ACP_TOKEN", "")       # 인자로 받지 않는다 — 설정 파일에 평문으로 남는다
+    token = os.environ.get("LOGOSAI_ACP_TOKEN", "")       # never taken as an argument — it would sit in a config file in plaintext
     allow = [a.strip() for a in (args.agents or "").split(",") if a.strip()]
     bridge = McpBridge(HttpAcpTransport(args.acp, token=token, timeout=args.timeout),
                        mode=args.mode, allow=allow or None)
@@ -170,17 +170,17 @@ def main():
     # mcp
     p_mcp = sub.add_parser(
         "mcp", help="Expose an ACP server as an MCP stdio server",
-        description="ACP 서버(Logos ACP · logosai serve)를 MCP 클라이언트에 stdio 로 노출한다.\n"
+        description="Expose an ACP server (Logos ACP or logosai serve) to MCP clients over stdio.\n"
                     "  claude mcp add logosai -- logosai mcp --acp http://localhost:8888\n"
                     "  codex  mcp add logosai -- logosai mcp --acp http://localhost:8888\n"
-                    "인증 토큰은 환경변수 LOGOSAI_ACP_TOKEN 으로만 받는다.",
+                    "The auth token is read only from the LOGOSAI_ACP_TOKEN environment variable.",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p_mcp.add_argument("--acp", default=os.environ.get("LOGOSAI_ACP_URL", "http://localhost:9000"),
-                       help="ACP 서버 주소 (기본: $LOGOSAI_ACP_URL 또는 http://localhost:9000)")
+                       help="ACP server URL (default: $LOGOSAI_ACP_URL or http://localhost:9000)")
     p_mcp.add_argument("--mode", choices=["router", "direct"], default="router",
-                       help="router: logosai_agents+logosai_ask 두 도구(기본) / direct: 에이전트별 도구")
-    p_mcp.add_argument("--agents", default="", help="허용할 에이전트 id 목록(쉼표). 비우면 전체")
-    p_mcp.add_argument("--timeout", type=float, default=300.0, help="에이전트 실행 제한 시간(초)")
+                       help="router: two tools, logosai_agents+logosai_ask (default) / direct: one tool per agent")
+    p_mcp.add_argument("--agents", default="", help="Comma-separated agent ids to allow. Empty allows all")
+    p_mcp.add_argument("--timeout", type=float, default=300.0, help="Agent execution timeout (seconds)")
 
     args = parser.parse_args()
 

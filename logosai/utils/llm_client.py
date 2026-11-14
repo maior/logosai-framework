@@ -101,6 +101,15 @@ _COMPAT_PROVIDERS: Dict[str, Dict[str, Any]] = {
     "mistral":    {"base_url": "https://api.mistral.ai/v1", "api_key_env": "MISTRAL_API_KEY"},
     "xai":        {"base_url": "https://api.x.ai/v1", "api_key_env": "XAI_API_KEY"},
     "perplexity": {"base_url": "https://api.perplexity.ai", "api_key_env": "PERPLEXITY_API_KEY"},
+    # LG AI Research K-EXAONE (2026-11-13 실측). 추론을 끌 수 없고 추론 토큰이 max_tokens 에 포함된다
+    # (출력 166 중 141) → 기본 한도를 넉넉히. content 앞에 "\n\n" 이 붙어 온다 → strip.
+    # 선택 키: default_model · default_max_tokens · strip_content (없으면 예전 동작 그대로).
+    "exaone":     {"base_url": "https://api.exaone.ai/v1", "api_key_env": "EXAONE_API_KEY",
+                   "default_model": "k-exaone_v2.5", "default_max_tokens": 4096, "strip_content": True,
+                   # 서버 전체 동시 요청 한도 429 가 30초 넘게 이어진다(실측) — 혼잡만 길게 기다린다.
+                   "rate_limit_retries": 5,
+                   # 추론 + 혼잡 대기 — 에이전트 반복(도구·ReAct·계획)의 LLM 1회 제한(기본 15초)으로는 잘린다(실측).
+                   "default_timeout": 180},
 }
 
 
@@ -227,6 +236,13 @@ class LLMResponse:
         return self.content
 
 
+def llm_call_timeout(llm: Any, default: float = 15) -> float:
+    """에이전트 반복(도구·ReAct·계획)이 LLM 한 번에 기다릴 시간. 클라이언트가 timeout 을 가지면 그것,
+    없으면 예전 기본 15초. 다섯 곳에 박혀 있던 15초를 여기 하나로 모았다(2026-11-13 EXAONE)."""
+    t = getattr(llm, "timeout", None)
+    return float(t) if t else default
+
+
 class LLMClient:
     """통합 LLM 클라이언트"""
     
@@ -266,6 +282,17 @@ class LLMClient:
         # vLLM/LMStudio/Ollama(/v1)/TGI/LocalAI 를 openai 프로바이더로 사용.
         self.base_url = base_url if base_url is not None else _get_base_url()
         self.api_key = api_key
+        # 온-프렘 컨텍스트 크기 (2026-11-13): 명시 인자 > env/config. 없으면 보내지 않는다.
+        _nc = kwargs.pop("num_ctx", None)
+        if _nc is None:
+            try:
+                from ..config.llm_defaults import get_num_ctx
+                _nc = get_num_ctx()
+            except Exception:
+                _nc = None
+        self.num_ctx = int(_nc) if _nc else None
+        # 추론 강도 (2026-11-13 EXAONE: low|high|max). 있을 때만 보낸다. 호출 kwargs 가 우선.
+        self.reasoning_effort = kwargs.pop("reasoning_effort", None)
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.top_p = top_p
@@ -277,12 +304,14 @@ class LLMClient:
         # → base_url 단독 generic. enum 제약 제거로 "다양한 LLM 소화".
         self._compat = False
         self._compat_api_key_env: Optional[str] = None
+        self._compat_def: Dict[str, Any] = {}
         if self.provider in ("openai", "google", "anthropic"):
             pass  # 1군 native
         else:
             compat_def = _resolve_compat_provider(self.provider)
             if compat_def is not None:
                 self._compat = True
+                self._compat_def = compat_def
                 self._compat_api_key_env = compat_def.get("api_key_env")
                 # 명시 base_url > extra_params.base_url > 레지스트리 기본
                 # (config llm.base_url 은 기본 프로바이더 온-프렘용 — 여기 미적용)
@@ -300,15 +329,21 @@ class LLMClient:
                     | set(_get_extra_providers())
                 )
                 raise ValueError(
-                    f"지원되지 않는 프로바이더: {provider}. "
-                    f"가용: {', '.join(_known)} (또는 base_url 로 OpenAI-호환 서버 직접 지정, "
-                    f"config llm.providers 로 확장 가능)"
+                    f"Unknown LLM provider: {provider}. "
+                    f"Known: {', '.join(_known)}. For any other OpenAI-compatible server pass "
+                    f"base_url=..., or register it under llm.providers in ~/.logosai/config.json."
                 )
 
         # 프로바이더 라이브러리 사용 가능성 검사 (호환 계열은 openai SDK 필요)
         _lib_key = "openai" if self._compat else self.provider
         if not _PROVIDERS_AVAILABLE.get(_lib_key, False):
-            raise ImportError(f"{provider} 프로바이더에 필요한 라이브러리가 설치되지 않았습니다.")
+            _pkg = {"openai": "openai", "google": "google-genai", "anthropic": "anthropic"}[_lib_key]
+            raise ImportError(
+                f"The '{provider}' provider needs the '{_pkg}' package, which is not installed.\n"
+                f"  Fix:  pip install {_pkg}\n"
+                f"  Or install every supported provider SDK:  pip install \"logosai[llm]\"\n"
+                f"  Or use a provider you already have:  LLMClient(provider=...) / LOGOSAI_LLM_PROVIDER=..."
+            )
         
         # 기본 설정 사용 (설정 로딩 비활성화)
         # self._load_settings()  # 임시로 비활성화
@@ -317,7 +352,13 @@ class LLMClient:
         # 과거엔 openai 만 "gpt-4.1-mini" 로 하드코딩돼 config/env 모델(온-프렘
         # Qwen 등)이 무시됐다. 이제 미지정 시 항상 _get_default_model()(config/env).
         if not self.model:
-            self.model = _get_default_model()
+            # 레지스트리 기본 모델: 설정 공급자가 이 공급자가 아닐 때만 — 그때 설정 모델은 남의
+            # 공급자 것이다(gemini 이름을 exaone 서버에 보내면 안 된다).
+            _reg_model = self._compat_def.get("default_model")
+            if _reg_model and self.provider != (_get_default_provider() or "").lower():
+                self.model = _reg_model
+            else:
+                self.model = _get_default_model()
         
         if not self.api_key:
             import os
@@ -341,7 +382,9 @@ class LLMClient:
             self.api_key = "sk-local-onprem"
         
         if self.max_tokens is None:
-            self.max_tokens = 2000
+            self.max_tokens = self._compat_def.get("default_max_tokens", 2000)
+        if self.timeout is None:
+            self.timeout = self._compat_def.get("default_timeout")
         
         self._client = None
         self._langchain_client = None
@@ -379,7 +422,8 @@ class LLMClient:
         """클라이언트 초기화"""
         if self._initialized:
             return True
-        
+        self._init_error = None   # a retry after fixing the key must not report the old failure
+
         try:
             if self.provider == "openai":
                 # native AsyncOpenAI 단일 경로 (base_url 설정 시 온-프렘 endpoint).
@@ -395,7 +439,12 @@ class LLMClient:
             elif self.provider == "google":
                 # API 키가 설정되어 있는지 확인
                 if not self.api_key:
-                    raise ValueError("Google API 키가 설정되지 않았습니다. GOOGLE_API_KEY 환경변수를 설정하세요.")
+                    raise ValueError(
+                        "GOOGLE_API_KEY is not set (the default provider is Google Gemini).\n"
+                        "  Fix:  export GOOGLE_API_KEY=<your key>   (create one at https://aistudio.google.com/apikey)\n"
+                        "  Or pass api_key=... to LLMClient, or switch provider: "
+                        "LOGOSAI_LLM_PROVIDER=openai|anthropic|ollama|..."
+                    )
                 
                 self._client = genai.Client(api_key=self.api_key)
                 logger.info(f"Google genai 클라이언트 생성 완료 - API 키: {'***' + self.api_key[-4:] if len(self.api_key) > 4 else 'None'}")
@@ -422,7 +471,23 @@ class LLMClient:
             
         except Exception as e:
             logger.error(f"LLM 클라이언트 초기화 실패: {e}")
+            self._init_error = e
             return False
+
+    async def _ensure_initialized(self) -> None:
+        """Initialize on first use, and fail with the real cause.
+
+        initialize() keeps its bool contract, so a missing key used to surface one step later as
+        "'NoneType' object has no attribute 'models'" — the fix was only in a log line.
+        """
+        if self._initialized:
+            return
+        await self.initialize()
+        # Raise only on a recorded failure. Subclasses and test doubles override initialize() without
+        # the bool contract (returning None is common) — those keep working exactly as before.
+        cause = getattr(self, "_init_error", None)
+        if not self._initialized and cause is not None:
+            raise RuntimeError(f"LLM client initialization failed ({self.provider}) — {cause}") from cause
     
     async def invoke(self, message: str, **kwargs) -> LLMResponse:
         """단일 메시지로 LLM 호출"""
@@ -445,8 +510,7 @@ class LLMClient:
             async for chunk in llm.invoke_stream("Tell me about AI"):
                 print(chunk, end="", flush=True)
         """
-        if not self._initialized:
-            await self.initialize()
+        await self._ensure_initialized()
 
         if self.provider == "google":
             async for chunk in self._stream_google(message, system_prompt):
@@ -479,12 +543,17 @@ class LLMClient:
             messages=api_messages,
             temperature=self.temperature,
             stream=True,
+            **self._request_extra(),
         )
+        _lead = bool(self._compat_def.get("strip_content"))   # 앞 공백만 버린다 — 중간 줄바꿈은 내용
         async for chunk in stream:
             try:
                 delta = chunk.choices[0].delta.content
             except (AttributeError, IndexError):
                 delta = None
+            if delta and _lead:
+                delta = delta.lstrip()
+                _lead = not delta
             if delta:
                 yield delta
 
@@ -564,8 +633,7 @@ class LLMClient:
 
     async def invoke_messages(self, messages: List[Union[LLMMessage, Dict[str, str]]], **kwargs) -> LLMResponse:
         """메시지 리스트로 LLM 호출"""
-        if not self._initialized:
-            await self.initialize()
+        await self._ensure_initialized()
 
         # 메시지 형식 통일
         formatted_messages = []
@@ -600,6 +668,7 @@ class LLMClient:
         if precheck_llm_call is not None:
             precheck_llm_call()
 
+        _explicit_retries = "_max_retries" in kwargs
         max_retries = kwargs.pop("_max_retries", 2)
         last_error = None
         _start_time = _time.time()
@@ -611,7 +680,10 @@ class LLMClient:
                 _prompt_preview = msg.content[:200] if msg.content else ""
                 break
 
-        for attempt in range(max_retries + 1):
+        # while: 혼잡(429)이면 반복 도중 max_retries 가 늘어난다 — range() 는 처음 값에 고정된다.
+        attempt = -1
+        while attempt < max_retries:
+            attempt += 1
             try:
                 if self.provider == "openai" or self._compat:
                     # native openai + OpenAI-호환 계열(ollama/groq/... /generic)
@@ -621,10 +693,12 @@ class LLMClient:
                 elif self.provider == "anthropic":
                     response = await self._call_anthropic(formatted_messages, **kwargs)
                 else:
-                    raise ValueError(f"지원되지 않는 프로바이더: {self.provider}")
+                    raise ValueError(f"Unknown LLM provider: {self.provider}")
 
                 # 출력 한도 잘림을 드러낸다 — 잘린 응답이 정상 응답처럼 돌아가지 않도록.
                 self._mark_truncation(response, kwargs)
+                if self.provider == "openai" or self._compat:
+                    self._mark_input_truncation(response)
 
                 # Harness per-execution budget: 토큰(비용) 누적 (예산 미활성 시 no-op).
                 try:
@@ -682,14 +756,65 @@ class LLMClient:
                 raise  # Non-retryable
             except Exception as e:
                 last_error = e
+                # 혼잡(429)은 레지스트리가 허용한 만큼 더 길게 기다린다(2·4·8·16·30초). 호출자가
+                # 재시도 횟수를 직접 정했으면 그 뜻을 따른다. 다른 오류·다른 공급자는 예전 그대로.
+                _rl = self._compat_def.get("rate_limit_retries")
+                # 하루 한도 429('day limit')는 혼잡이 아니다 — 길게 기다려도 오늘 풀리지 않는다.
+                _busy = (bool(_rl) and getattr(e, "status_code", None) == 429
+                         and "day limit" not in str(e).lower())
+                if _busy and not _explicit_retries:
+                    max_retries = max(max_retries, _rl)
                 if attempt < max_retries:
-                    delay = min(1.0 * (2 ** attempt), 5.0)
+                    delay = min(2.0 * (2 ** attempt), 30.0) if _busy else min(1.0 * (2 ** attempt), 5.0)
                     logger.debug(f"LLM retry {attempt+1}/{max_retries}: {type(e).__name__} (delay={delay:.1f}s)")
                     await _aio.sleep(delay)
                     continue
                 logger.error(f"LLM 호출 실패 ({max_retries+1}회 시도): {e}")
                 raise
     
+    def _onprem_extra(self) -> Dict[str, Any]:
+        """온-프렘(OpenAI-호환) 요청에 실을 컨텍스트 크기. 클라우드 OpenAI 에는 아무것도 싣지 않는다.
+        모든 chat.completions.create 호출이 이 도우미를 쓴다 — 경로마다 손으로 붙이면 새 경로가 빠진다."""
+        if self.num_ctx and (self.base_url or self._compat):
+            return {"extra_body": {"options": {"num_ctx": self.num_ctx}}}
+        return {}
+
+    def _request_extra(self, kwargs: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """chat.completions.create 에 실을 추가값 전부 — num_ctx(온-프렘) + reasoning_effort.
+        모든 create 호출이 이 도우미 하나를 쓴다(AST 검사로 고정). 값이 없으면 아무것도 싣지 않는다."""
+        extra = self._onprem_extra()
+        effort = (kwargs or {}).get("reasoning_effort") or self.reasoning_effort
+        if effort:
+            body = dict(extra.get("extra_body") or {})
+            body["reasoning_effort"] = effort
+            extra = {**extra, "extra_body": body}
+        return extra
+
+    def _clean_content(self, content: Optional[str]) -> Optional[str]:
+        """레지스트리가 strip_content 를 요구하는 공급자만 앞뒤 공백을 지운다(EXAONE 의 앞 "\n\n").
+        다른 공급자의 공백은 의미가 있을 수 있어(코드 블록 등) 손대지 않는다."""
+        if content and self._compat_def.get("strip_content"):
+            return content.strip()
+        return content
+
+    def _mark_input_truncation(self, response: "LLMResponse") -> None:
+        """입력이 컨텍스트 상한에 닿았는지 — Ollama 는 넘는 앞부분을 잘라 버리고 오류를 내지 않는다.
+        prompt_tokens >= num_ctx 가 그 지문이다(2026-10-31 실측). 상한을 모르면 None — 모름 ≠ 잘리지 않음."""
+        try:
+            response.metadata = dict(response.metadata or {})
+            if not self.num_ctx:
+                response.metadata["input_truncated"] = None
+                return
+            used = self._extract_token_usage(response).get("input", 0) or 0
+            hit = used >= self.num_ctx
+            response.metadata["input_truncated"] = hit
+            if hit:
+                logger.warning(
+                    f"LLM 입력이 컨텍스트 상한에 닿았다 — model={self.model}, prompt_tokens={used} >= num_ctx={self.num_ctx}. "
+                    f"앞부분이 잘렸을 수 있다. num_ctx 를 늘리거나 입력을 줄여라.")
+        except Exception:
+            pass
+
     def _mark_truncation(self, response: "LLMResponse", kwargs: Dict[str, Any]) -> None:
         """metadata 에 finish_reason·truncated 를 싣고, 잘렸으면 경고한다. 응답을 훼손하지 않는다."""
         try:
@@ -794,8 +919,7 @@ class LLMClient:
         Returns:
             LLMResponse — content에 텍스트, tool_calls에 호출 요청
         """
-        if not self._initialized:
-            await self.initialize()
+        await self._ensure_initialized()
 
         formatted = [LLMMessage(**m) if isinstance(m, dict) else m for m in messages]
 
@@ -850,6 +974,7 @@ class LLMClient:
             temperature=self.temperature,
             max_tokens=kwargs.get("max_tokens", self.max_tokens),
             tools=oai_tools,
+            **self._request_extra(kwargs),
         )
         msg = response.choices[0].message
         tool_calls = []
@@ -860,7 +985,7 @@ class LLMClient:
                 args = {}
             tool_calls.append(ToolCall(name=tc.function.name, args=args, id=getattr(tc, "id", "")))
         return LLMResponse(
-            content=msg.content or "",
+            content=self._clean_content(msg.content) or "",
             provider=self.provider,
             model=self.model,
             tool_calls=tool_calls or None,
@@ -1139,11 +1264,12 @@ class LLMClient:
                     model=self.model,
                     messages=api_messages,
                     temperature=self.temperature,
-                    max_tokens=kwargs.get("max_tokens", self.max_tokens)
+                    max_tokens=kwargs.get("max_tokens", self.max_tokens),
+                    **self._request_extra(kwargs),
                 )
                 
                 return LLMResponse(
-                    content=response.choices[0].message.content,
+                    content=self._clean_content(response.choices[0].message.content),
                     provider=self.provider,
                     model=self.model,
                     usage=response.usage.dict() if response.usage else None,
@@ -1368,7 +1494,7 @@ class LLMClient:
         신규 코드는 invoke/invoke_messages 를 직접 사용할 것.
         """
         if not self._initialized:
-            raise ValueError("클라이언트가 초기화되지 않았습니다. initialize()를 먼저 호출하세요.")
+            raise ValueError("The client is not initialized. Call `await client.initialize()` first.")
         return GoogleLangChainWrapper(self)
     
     @classmethod

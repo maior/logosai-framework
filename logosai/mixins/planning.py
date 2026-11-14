@@ -13,6 +13,12 @@ import asyncio
 from typing import Dict, Any, Optional, List
 
 
+def llm_call_timeout(llm):
+    # 지연 import — 모듈 최상단에서 llm_client 를 부르면 utils/__init__ → agent 순환에 걸린다.
+    from ..utils.llm_client import llm_call_timeout as _t
+    return _t(llm)
+
+
 class PlanningMixin:
     """Goal 분해 + 실행 — plan(), plan_stream()."""
 
@@ -88,7 +94,7 @@ class PlanningMixin:
                     f"아래 단계별 결과를 종합하여 사용자의 원래 질문에 대한 최종 답변을 작성하세요.\n\n"
                     f"원래 질문: {query}\n\n단계별 결과:\n{combined[:3000]}\n\n"
                     f"종합적이고 정리된 최종 답변을 작성하세요."
-                ), timeout=15)
+                ), timeout=llm_call_timeout(llm))
                 final = synth.content if hasattr(synth, 'content') else str(synth)
             except HarnessBudgetExceeded:
                 raise  # 예산 초과를 삼키면 하네스 차단이 폴백 뒤에 숨는다
@@ -188,7 +194,7 @@ class PlanningMixin:
                 synth = await asyncio.wait_for(llm.invoke(
                     f"아래 단계별 결과를 종합하여 원래 질문에 대한 최종 답변을 작성하세요.\n\n"
                     f"질문: {query}\n\n결과:\n{combined[:3000]}\n\n종합 답변 작성."
-                ), timeout=15)
+                ), timeout=llm_call_timeout(llm))
                 final = synth.content if hasattr(synth, 'content') else str(synth)
             except HarnessBudgetExceeded:
                 raise  # 예산 초과를 삼키면 하네스 차단이 폴백 뒤에 숨는다

@@ -138,7 +138,7 @@ def auto_validate():
                     errors.extend(validation_errors)
             
             if errors:
-                raise ValueError(f"파라미터 검증 실패: {'; '.join(errors)}")
+                raise ValueError(f"Parameter validation failed: {'; '.join(errors)}")
             
             return validated
         
@@ -361,7 +361,7 @@ def rate_limit(requests_per_minute: int = 60,
             
             # 요청 제한 확인
             if len(history) >= requests_per_minute:
-                raise Exception(f"요청 속도 제한 초과: 분당 {requests_per_minute}회 제한")
+                raise Exception(f"Rate limit exceeded: {requests_per_minute} requests per minute.")
             
             # 현재 요청 기록
             history.append(current_time)

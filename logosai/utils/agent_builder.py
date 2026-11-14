@@ -48,7 +48,7 @@ def create_agent(agent_type: Union[AgentType, str], config: Optional[AgentConfig
     # 에이전트 클래스 가져오기
     agent_class = AGENT_CLASS_MAP.get(agent_type)
     if agent_class is None:
-        raise ValueError(f"지원하지 않는 에이전트 유형: {agent_type}")
+        raise ValueError(f"Unsupported agent type: {agent_type}")
     
     # 에이전트 인스턴스 생성
     return agent_class(config) 

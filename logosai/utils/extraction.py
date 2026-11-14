@@ -111,7 +111,7 @@ async def extract_series_llm(
         content = resp.content if hasattr(resp, "content") else str(resp)
         start, end = content.find("{"), content.rfind("}") + 1
         if start < 0 or end <= start:
-            raise ValueError(f"JSON 없음: {content[:200]}")
+            raise ValueError(f"No JSON found in: {content[:200]}")
         parsed = json.loads(content[start:end])
     except Exception as e:
         return {"status": "error", "reason": str(e)[:200]}
