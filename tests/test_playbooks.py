@@ -223,6 +223,7 @@ def _run(agent, llm):
 
 
 def test_tool_loop_offers_the_index_and_serves_the_body_on_request(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOGOSAI_PLAYBOOK_MODE", "index")     # the older form; the default picks one (test_playbook_select.py)
     agent = _agent(tmp_path, monkeypatch)
     agent.propose_playbook("fx-fallback", "환율 실패 시 순서", BODY, evidence="trace 4f2a")
     PlaybookStore(tmp_path).approve("currency_agent", "fx-fallback", by="reviewer")

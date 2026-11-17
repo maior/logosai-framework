@@ -103,8 +103,9 @@ under that span.
 
 `agent.propose_playbook(name, description, body, evidence)` stores a procedure as `proposed`.
 It reaches no prompt until a person runs `logosai playbook approve <name> --agent <id>` and
-`LOGOSAI_PLAYBOOKS=true` is set. Then `run_with_tools` lists approved playbooks (one line each)
-and serves a body through the `playbook_view` tool. Agents cannot approve. Names are lowercase
+`LOGOSAI_PLAYBOOKS=true` is set. Then `run_with_tools` asks one narrow question to pick the approved
+playbook that fits the request and puts that body in the prompt (nothing is added when none fits).
+`LOGOSAI_PLAYBOOK_MODE=index` keeps the older form: one line each, body through the `playbook_view` tool. Agents cannot approve. Names are lowercase
 slugs; body ≤ 2,000 characters; `evidence` is required. Report results with
 `agent.record_playbook_outcome(name, success)`.
 

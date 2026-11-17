@@ -211,18 +211,27 @@ class ToolUseMixin:
         sys_content = system_prompt or ""
         if memory_context:
             sys_content += f"\n\n{memory_context}"
-        # Approved playbooks: one line each in the prompt, the body only when the model asks.
-        # Empty unless LOGOSAI_PLAYBOOKS is on and a person approved something for this agent.
-        playbook_context = self.playbook_context() if hasattr(self, "playbook_context") else ""
-        if playbook_context:
-            from .playbook import PLAYBOOK_TOOL
-            sys_content += f"\n\n{playbook_context}"
-            tools = list(tools) + [{
-                "name": PLAYBOOK_TOOL,
-                "description": "Read the full text of an approved playbook by name.",
-                "parameters": {"name": {"type": "string", "description": "playbook name from the list"}},
-            }]
-            tool_executors = {**tool_executors, PLAYBOOK_TOOL: self.playbook_view}
+        # Approved playbooks. Empty unless LOGOSAI_PLAYBOOKS is on and a person approved something for
+        # this agent. Default: ask one narrow question, put the body of the playbook that fits into the
+        # prompt (a small model rarely opens a listed playbook by itself — 2 of 12 against 11 of 12).
+        # LOGOSAI_PLAYBOOK_MODE=index keeps the older form: one line each, body through a view tool.
+        if hasattr(self, "select_playbook"):
+            from .playbook import PLAYBOOK_TOOL, playbook_instructions, playbook_mode
+            if playbook_mode() == "index":
+                playbook_context = self.playbook_context()
+                if playbook_context:
+                    sys_content += f"\n\n{playbook_context}"
+                    tools = list(tools) + [{
+                        "name": PLAYBOOK_TOOL,
+                        "description": "Read the full text of an approved playbook by name.",
+                        "parameters": {"name": {"type": "string", "description": "playbook name from the list"}},
+                    }]
+                    tool_executors = {**tool_executors, PLAYBOOK_TOOL: self.playbook_view}
+            else:
+                chosen = await self.select_playbook(query, llm)
+                if chosen is not None:
+                    sys_content += ("\n\n" if sys_content else "") + playbook_instructions(chosen)
+                    self._playbook_store().record_use(self.id, chosen.name)
         if sys_content:
             messages.append({"role": "system", "content": sys_content})
         messages.append({"role": "user", "content": query})
