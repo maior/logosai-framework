@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![GitHub](https://img.shields.io/badge/GitHub-logosai--framework-181717?logo=github)](https://github.com/maior/logosai-framework)
 
-**Build AI agents in 4 lines. Orchestrate 63+ agents. Self-evolving. Observable.**
+**Build an AI agent in 4 lines. Orchestrate many. See every run.**
 
 LogosAI is a Python framework for building, orchestrating, and evolving AI agents. Create a single agent with minimal code, or build a multi-agent system where agents collaborate, debate, learn from each other, and improve themselves autonomously — with full observability via LogosPulse.
 
@@ -30,27 +30,31 @@ Runnable scripts for everything below are in [`samples/`](samples/).
   <img src="https://raw.githubusercontent.com/maior/logosai-framework/main/docs/self-evolution-flow.svg" alt="Self-Evolution Flow" width="100%"/>
 </p>
 
-## Why LogosAI?
+## What is in this package
 
-| | LogosAI | LangGraph | CrewAI | OpenAI SDK | OpenClaw | Claude Agent SDK | Google ADK |
-|---|---------|-----------|--------|------------|----------|-----------------|------------|
-| **Agent creation** | 4 lines | 30+ lines | 15+ lines | 10+ lines | — | 10+ lines | 10+ lines |
-| **Tool Use (function calling)** | ✅ Auto-inject | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **ReAct (Think→Act→Observe)** | ✅ `react()` | ✅ | ✅ | ✅ | — | ✅ | ✅ |
-| **Persistent Memory** | ✅ PostgreSQL/SQLite + embedding search | ✅ | ✅ | Limited | Local | Limited | Limited |
-| **LLM Streaming** | ✅ Token-by-token | ✅ | — | ✅ | ✅ | ✅ | ✅ |
-| **Structured Output** | ✅ Pydantic schema | ✅ | ✅ | ✅ | — | ✅ | ✅ |
-| **Error Recovery** | ✅ @retry + re-prompt | ✅ | ✅ | ✅ | — | ✅ | ✅ |
-| **Self-evolution** | ✅ Auto-fix + deploy | — | — | — | — | — | — |
-| **Observability** | ✅ LogosPulse (OTel-style traces) | Partial | — | — | — | — | ✅ OTel native |
-| **Desktop control** | ✅ Gmail, KakaoTalk, Notion | — | — | — | ✅ 20+ channels | — | — |
-| **Browser search** | ✅ Real Chrome | — | — | — | ✅ | — | — |
-| **Agent-to-agent** | ✅ `call_agent()` built-in | Manual | Manual | — | — | ✅ | ✅ |
-| **Agent debate** | ✅ 5-phase voting | — | — | — | — | — | — |
-| **Sub-agent spawn** | ✅ `spawn_agent()` | ✅ | ✅ | — | — | ✅ | ✅ |
-| **Mixin architecture** | ✅ Composable mixins | — | — | — | — | — | — |
-| **Ontology-based routing** | ✅ GNN+RL+KG | — | — | — | — | — | — |
-| **LLM providers** | OpenAI, Anthropic, Gemini, Ollama | OpenAI-centric | OpenAI-centric | OpenAI only | Multiple | Claude only | Google-centric |
+Everything in this table ships with `pip install logosai` and is covered by the test suite (about 1,300 tests).
+The last column says what we know from running it against real models, including what does not work well yet.
+
+| Area | What you get | Status and limits |
+|---|---|---|
+| **Agent creation** | `@agent` decorator (4 lines), `SimpleAgent`, `LogosAIAgent` | Stable |
+| **LLM client** | One client for OpenAI, Anthropic, Gemini, Ollama and OpenAI-compatible servers; streaming; structured output | Adapts to a provider's rejected request parameter and remembers it. A model that refuses tools on chat.completions is asked through the Responses API (OpenAI only) |
+| **Tool use** | `register_tool()`, `run_with_tools()` | A loop that ends with no answer is an error, not a success. Small models still skip tools sometimes |
+| **ReAct** | `react()` — think, act, observe | On gemini-2.5-flash-lite: lookups answered correctly in 8 of 10 runs (small sample) |
+| **Memory** | `memorize()`, `recall()` — PostgreSQL with an in-memory fallback; SQLite store for personal mode; embedding search | Embedding search needs an embedding provider |
+| **Planning** | `plan()`, `plan_stream()` — goal decomposition | — |
+| **Multi-agent** | `call_agent()`, `delegate()`, `spawn_agent()`, debate, message bus | — |
+| **Orchestration** | `logosai.orchestration` — plan, validate, run (sequential, parallel, hybrid), streaming progress; a fit check for one-agent plans | The planner is an LLM: on our 35-scenario set it scores about 261 of 280, and unrelated prompt changes move which scenarios fail |
+| **Resident** | `logosai resident` — standing goals, schedule, journal, requests for new agents | A person adds or approves every goal and every new agent |
+| **Playbooks** | Procedures an agent proposes and a person approves | With one approved playbook, flash-lite followed it in 11 of 12 runs; not measured with many playbooks |
+| **Observability** | Trace spans, executions and LLM calls sent to [LogosPulse](https://github.com/maior/logosai-pulse) | Opt-in — nothing is sent until you enable it |
+| **MCP bridge** | `logosai mcp` — use your agents from Claude Code or Codex | — |
+| **Self-evolution** | `logosai.evolution` — detect failures, propose fixes | Off by default. Automatic repair and deploy need an agent runtime and [FORGE](#forge-agent-builder-optional) |
+
+**Not in this package.** The desktop, document-generation, maps and scheduled-report agents described further
+down run in the authors' reference deployment (an ACP server with about 90 registered agents). That deployment is
+not published. This repository ships the framework, the server (`SimpleACPServer`) and two sample agents; the
+sections below that describe those agents are marked.
 
 ## Quick Start
 
@@ -234,18 +238,19 @@ await self.share_learning(
 learnings = await self.get_learnings(tags=["gmail"])
 ```
 
-### Agentic AI (v0.12) — Mixin Architecture
+### Agentic AI — Mixin Architecture
 
-`LogosAIAgent` is built from five composable mixins, each independently usable:
+`LogosAIAgent` is built from composable mixins, each independently usable:
 
 | Mixin | File | Capabilities |
 |-------|------|--------------|
 | **ToolUseMixin** | `mixins/tool_use.py` | `register_tool()`, `run_with_tools()`, `register_tool_object()` |
 | **MemoryMixin** | `mixins/memory.py` | `memorize()`, `recall()`, `forget()` — embedding hybrid search |
-| **ReactMixin** | `mixins/react.py` | `react()` — Think→Act→Observe loop |
+| **ReActMixin** | `mixins/react.py` | `react()` — Think→Act→Observe loop |
 | **PlanningMixin** | `mixins/planning.py` | `plan()`, `plan_stream()` — Goal decomposition tree |
 | **MultiAgentMixin** | `mixins/multi_agent.py` | `call_agent()`, `delegate()`, `spawn_agent()` |
-| **PlaybookMixin** | `mixins/playbook.py` | `propose_playbook()`, `playbook_context()` — procedure notes; a person approves them |
+| **PlaybookMixin** | `mixins/playbook.py` | `propose_playbook()`, `select_playbook()` — procedure notes; a person approves them |
+| **HttpToolMixin** | `mixins/http_tool.py` | call an external HTTP tool and use only what it returns |
 
 ```python
 # Tool Use — 3 ways to register tools
@@ -275,7 +280,7 @@ plan = await agent.plan("Build a web scraper for news articles")
 async for step in agent.plan_stream("Build a web scraper"):
     print(step)  # Streams decomposition steps in real-time
 
-# Structured Output — enforce JSON schema
+# Structured Output — enforce JSON schema (`ask_llm_structured` and `ask_llm_stream` are `SimpleAgent` methods)
 from pydantic import BaseModel
 class Weather(BaseModel):
     city: str
@@ -317,6 +322,10 @@ logosai resident journal
 - State: `~/.logosai/resident/<name>/goals.json` and `journal.jsonl` (`LOGOSAI_RESIDENT_DIR`).
 - From code, pass any `async (goal_text) -> result` as the executor:
   `Resident("desk", executor=my_agent.process)`. `notify=` is optional and off by default.
+- When a goal is paused because every run of the streak gave an answer that failed evaluation, the resident
+  records a request for a new agent with those runs as evidence (`logosai resident growth`). Nothing is built
+  until you run `logosai resident growth-approve <id>`; the goal is then run once more and resumed only if it passes.
+  Outages do not produce a request.
 
 ### Playbooks — procedures an agent proposes and you approve
 
@@ -338,8 +347,11 @@ logosai playbook approve fx-fallback --agent currency_agent
 export LOGOSAI_PLAYBOOKS=true      # agents read approved playbooks only when this is on
 ```
 
-With the switch on, `run_with_tools` adds one line per approved playbook to the system prompt
-and a `playbook_view` tool; the body is loaded only when the model asks for it. Limits: body
+With the switch on, `run_with_tools` asks the model one narrow question — is one of the approved
+playbooks about this kind of task — and puts the body of that playbook in the system prompt. When
+none fits, nothing is added and no tool is offered. (Listing the playbooks and leaving the model to
+open one worked in 2 of 12 runs on a small model; picking first worked in 11 of 12. The older form is
+`LOGOSAI_PLAYBOOK_MODE=index`.) Limits: body
 2,000 characters, description 200, 30 playbooks per agent, 3,000 characters of index. A playbook
 that fails twice and succeeds in fewer than half of its recorded outcomes is switched off
 (`agent.record_playbook_outcome(name, success)` — the tool loop does not record outcomes for you).
@@ -351,6 +363,8 @@ correct; approval is your judgement.
 **Capabilities**: Tool Use · ReAct · Memory (embedding search) · Goal Decomposition · Streaming · Structured Output · Error Recovery · Context Management
 
 ### Document Generation — Desktop Native
+
+> Reference deployment only — these agents are not in the public repositories.
 
 Generate professional documents through natural language:
 
@@ -415,7 +429,7 @@ await evolution.enable()
 
 **Capabilities**: Self-Healing · Self-Growing · Self-Evaluation
 
-**Safety**: Circuit Breaker (3 failures → 1h cooldown) · Confidence Gates · Fix History
+**Safety**: Circuit breaker · Confidence gates · Fix history. `EvolutionConfig.enabled` is `False` by default.
 
 ### FORGE Agent Builder (Optional)
 
@@ -432,7 +446,7 @@ result = await forge.improve_agent(code, failure_log)      # Fix bugs
 result = await forge.enhance_agent(code, "add caching")    # Add features
 ```
 
-Autonomous evolution loop:
+Autonomous evolution loop, as it runs in the reference deployment's agent runtime (opt-in there too):
 ```
 Agent fails → FailureLogger → 30% threshold → FORGE improves
 → Confidence Gate (≥0.95) → RollbackManager backup
@@ -441,7 +455,9 @@ Agent fails → FailureLogger → 30% threshold → FORGE improves
 
 ### Desktop Agent
 
-Control your desktop through natural language — 63+ agents, each independent:
+> Reference deployment only — these agents are not in the public repositories.
+
+Control your desktop through natural language — each agent independent:
 
 ```
 desktop_agent (dynamic LLM router — no hardcoded routes)
@@ -467,6 +483,8 @@ desktop_agent (dynamic LLM router — no hardcoded routes)
 
 ### Auto Reports
 
+> Reference deployment only — not in the public repositories.
+
 ```
 "Every morning at 8am, search Seoul weather and send via KakaoTalk"
 "If Bitcoin exceeds $80,000, notify me by email"
@@ -478,14 +496,15 @@ Web management: `http://localhost:8010/auto-reports`
 
 ## Testing
 
-54 tests across framework core, Agentic AI, and observability:
+About 1,300 tests. They run without API keys or network — model calls are faked:
 
 ```bash
-pytest logosai/tests/ -v           # Framework + Agentic AI tests
-pytest logos_pulse/tests/ -v      # Observability + tracing tests
+pip install -e ".[dev]"
+pytest tests/ -q
 ```
 
-Key coverage: Tool Use · ReAct · Persistent Memory · Goal Decomposition · Span Tracing · Feedback API · Learning Loop · SSE Bidirectional · Interaction Engine (31 tests + 7 evaluations)
+Every code example in the bundled LLM guide (`logosai/llms.txt`) is executed by the suite.
+Numbers quoted in this README that come from real models are small samples; each says which model.
 
 ## Documentation
 
@@ -495,7 +514,7 @@ Key coverage: Tool Use · ReAct · Persistent Memory · Goal Decomposition · Sp
 | [ACP Protocol](docs/ACP_PROTOCOL.md) | Agent Communication Protocol — endpoints, call_agent(), Auto Reports |
 | [Building Agentic AI](docs/BUILDING_AGENTIC_AI.md) | LLM integration, collaboration, debate, evolution |
 | [Building an ACP Server](docs/BUILDING_ACP_SERVER.md) | Deploy multi-agent servers with JSON-RPC + SSE |
-| [Samples](samples/) | Runnable examples — ResearchAgent, calculator, hello world |
+| [Samples](samples/) | Runnable examples — hello world, calculator, decorator agent, ACP server |
 
 ## Full Stack Quick Start
 
@@ -520,7 +539,7 @@ cd ~/logosai
 |---------|------|-------------|
 | logos_web | 8010 | Next.js frontend — chat, [admin](/admin), auto reports, [architecture](/architecture) |
 | logos_api | 8090 | FastAPI backend — auth, streaming, memory, Telegram bot |
-| ACP Server | 8888 | Agent runtime — 63+ agents, self-evolution, L3/L4, Desktop Native |
+| ACP Server | 8888 | Agent runtime — starts with the sample agents; add your own |
 | LogosPulse API | 8095 | Observability backend — execution traces, LLM metrics, costs |
 | LogosPulse UI | 8096 | Observability dashboard — span tree, feedback, learning loop |
 | PostgreSQL | 5432 | Database |
@@ -541,7 +560,7 @@ cd ~/logosai
 
 | Repository | Description |
 |-----------|-------------|
-| [logosai-ontology](https://github.com/maior/logosai-ontology) | Multi-agent orchestration (GNN+RL+KG+LLM) |
+| [logosai-ontology](https://github.com/maior/logosai-ontology) | Knowledge graph, grounded retrieval, and the Logos planner (knowledge graph + LLM; a learned selector is optional and off by default) |
 | [logosai-api](https://github.com/maior/logosai-api) | FastAPI backend server |
 | [logosai-web](https://github.com/maior/logosai-web) | Next.js frontend |
 | [logosai-pulse](https://github.com/maior/logosai-pulse) | Agent Observability (traces, metrics, feedback) |
