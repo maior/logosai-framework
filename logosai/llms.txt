@@ -84,6 +84,11 @@ remembers per (provider, endpoint, model). No model-name list is kept.
 A resident run is recorded in LogosPulse (when sending is enabled) as a `resident.run` span, an
 execution row for `resident:<name>`, and a `resident.goal_paused` event when a goal is paused.
 
+A model that refuses function tools on chat.completions is asked through the OpenAI Responses API
+next (official OpenAI provider only), where the call comes back structured; if that fails too the
+client remembers it and uses the prompt fallback. Streaming calls adapt to a rejected parameter the
+same way, but never restart once text has been yielded.
+
 Growth requests: when a goal is paused because every run of the streak produced an answer that
 failed evaluation, the resident records a request for a new agent (`store.growth()`, status
 `proposed`, with the failed runs as evidence). It builds nothing. A person approves it —

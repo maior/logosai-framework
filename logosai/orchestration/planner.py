@@ -214,6 +214,8 @@ async def enforce_fit_gate(
         "required_resources": [],
         "suggested_agent_description": query,
         "reason": f"선택된 에이전트 {unfit} 는 설명상 이 요청을 수행할 수 없고 대체 에이전트가 없음",
+        # 이 요청을 못 한다고 판정된 에이전트 — 생성 전 '같은 기능이 이미 있나' 확인이 이걸 되돌려 주면 안 된다
+        "rejected_agents": [unfit],
     }}, {"unfit": unfit, "outcome": "gap"}
 
 

@@ -317,6 +317,30 @@ def tool_history_openai(messages: List["LLMMessage"]) -> List[Dict[str, Any]]:
     return out
 
 
+def tool_history_responses(messages: List["LLMMessage"]) -> List[Dict[str, Any]]:
+    """→ OpenAI Responses API 의 input 항목. 호출은 function_call, 결과는 function_call_output."""
+    import json as _json
+    paired, out = _paired_tool_ids(messages), []
+    for m in messages:
+        if m.role == "assistant" and m.tool_calls:
+            calls = [_tc_fields(tc) for tc in m.tool_calls]
+            if all(i in paired for _, _, i in calls):
+                if m.content:
+                    out.append({"role": "assistant", "content": m.content})
+                out.extend({"type": "function_call", "call_id": i, "name": n,
+                            "arguments": _json.dumps(a, ensure_ascii=False)} for n, a, i in calls)
+            else:
+                out.append({"role": "assistant", "content": _calls_as_text(m)})
+        elif m.role == "tool":
+            if m.tool_call_id in paired:
+                out.append({"type": "function_call_output", "call_id": m.tool_call_id, "output": m.content})
+            else:
+                out.append({"role": "user", "content": _tool_result_text(m)})
+        else:
+            out.append({"role": m.role, "content": m.content})
+    return out
+
+
 def tool_history_anthropic(messages: List["LLMMessage"]):
     """→ (system 문자열 또는 None, messages). 연달은 결과는 한 user 턴의 tool_result 블록들."""
     paired, out = _paired_tool_ids(messages), []
@@ -1156,7 +1180,7 @@ class LLMClient:
             # OpenAI-호환 native function calling (2026-07-07 — 기존엔 프롬프트 폴백).
             # 일부 호환 서버는 tools 미지원 → 실패 시 기존 폴백으로 강등.
             if _PARAM_QUIRKS.get(self._quirk_key(), {}).get("no_native_tools"):
-                return await self._call_with_tools_fallback(formatted, tools, **kwargs)
+                return await self._tools_without_chat_api(formatted, tools, **kwargs)
             try:
                 return await self._call_openai_with_tools(formatted, tools, **kwargs)
             except Exception as e:
@@ -1166,6 +1190,7 @@ class LLMClient:
                 _m = str(e).lower()
                 if getattr(e, "status_code", None) == 400 and ("function tools" in _m or "reasoning_effort" in _m):
                     _PARAM_QUIRKS.setdefault(self._quirk_key(), {})["no_native_tools"] = True
+                    return await self._tools_without_chat_api(formatted, tools, **kwargs)
                 return await self._call_with_tools_fallback(formatted, tools, **kwargs)
         if self.provider == "anthropic":
             # Anthropic native tool use (2026-07-19 — 기존엔 프롬프트 폴백).
@@ -1177,6 +1202,49 @@ class LLMClient:
                 return await self._call_with_tools_fallback(formatted, tools, **kwargs)
         # 그 외: 도구 설명을 시스템 프롬프트에 포함하는 폴백
         return await self._call_with_tools_fallback(formatted, tools, **kwargs)
+
+    async def _tools_without_chat_api(self, messages: List[LLMMessage], tools: List[Dict[str, Any]],
+                                      **kwargs) -> LLMResponse:
+        """chat.completions 가 도구를 못 받는 모델의 도구 호출. 공식 OpenAI 라면 Responses API 를 먼저 쓴다 —
+        거기서는 구조로 된 호출이 온다(gpt-6.1-sol 실측 2026-11-18). 호환 서버에는 그 엔드포인트가 없을 수 있어
+        묻지 않는다. Responses 도 실패하면 기억하고 프롬프트 폴백으로 간다."""
+        quirks = _PARAM_QUIRKS.setdefault(self._quirk_key(), {})
+        if (self.provider == "openai" and not quirks.get("no_responses_tools")
+                and hasattr(self._client, "responses")):
+            try:
+                return await self._call_openai_responses_with_tools(messages, tools, **kwargs)
+            except Exception as e:
+                quirks["no_responses_tools"] = True
+                logger.warning(f"{self.model}: Responses API 도구 호출 실패, 프롬프트 폴백: {str(e)[:160]}")
+        return await self._call_with_tools_fallback(messages, tools, **kwargs)
+
+    async def _call_openai_responses_with_tools(self, messages: List[LLMMessage], tools: List[Dict[str, Any]],
+                                                **kwargs) -> LLMResponse:
+        """OpenAI Responses API 의 function calling. temperature 는 싣지 않는다 — 이 길로 오는 것은 추론 모델이다."""
+        import json as _json
+        response = await self._client.responses.create(
+            model=self.model,
+            input=tool_history_responses(messages),
+            tools=[{"type": "function", "name": t["name"], "description": t.get("description", ""),
+                    "parameters": {"type": "object", "properties": t.get("parameters", {})}} for t in tools],
+            max_output_tokens=kwargs.get("max_tokens", self.max_tokens),
+        )
+        tool_calls = []
+        for item in (getattr(response, "output", None) or []):
+            if getattr(item, "type", "") != "function_call":
+                continue
+            try:
+                args = _json.loads(getattr(item, "arguments", "") or "{}")
+            except (ValueError, TypeError):
+                args = {}
+            tool_calls.append(ToolCall(name=item.name, args=args, id=getattr(item, "call_id", "") or item.name))
+        return LLMResponse(
+            content=self._clean_content(getattr(response, "output_text", "") or "") or "",
+            provider=self.provider,
+            model=self.model,
+            tool_calls=tool_calls or None,
+            raw_response=response,
+        )
 
     async def _call_openai_with_tools(
         self,

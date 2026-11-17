@@ -137,6 +137,7 @@ def test_a_replan_that_does_not_help_becomes_a_gap(second):
     assert out["stages"] == [] and out["capability_gap"]["detected"] is True
     assert "f2c" in out["capability_gap"]["reason"] and out["capability_gap"]["suggested_agent_description"] == QUERY
     assert verdict == {"unfit": "f2c", "outcome": "gap"}
+    assert out["capability_gap"]["rejected_agents"] == ["f2c"]
     assert out["reasoning"] == "r"                # the rest of the plan data is kept
 
 
