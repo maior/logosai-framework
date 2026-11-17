@@ -245,6 +245,7 @@ learnings = await self.get_learnings(tags=["gmail"])
 | **ReactMixin** | `mixins/react.py` | `react()` — Think→Act→Observe loop |
 | **PlanningMixin** | `mixins/planning.py` | `plan()`, `plan_stream()` — Goal decomposition tree |
 | **MultiAgentMixin** | `mixins/multi_agent.py` | `call_agent()`, `delegate()`, `spawn_agent()` |
+| **PlaybookMixin** | `mixins/playbook.py` | `propose_playbook()`, `playbook_context()` — procedure notes; a person approves them |
 
 ```python
 # Tool Use — 3 ways to register tools
@@ -294,6 +295,58 @@ results = await agent.delegate([
 async for chunk in agent.ask_llm_stream("Tell me about AI"):
     print(chunk, end="")
 ```
+
+### Resident — one agent that stays
+
+`logosai resident` keeps standing goals, runs each when it is due through an orchestrator, and
+journals every run. It never plans or calls a model itself.
+
+```bash
+logosai resident add "Summarize today's USD/KRW rate in one line" --every 1d
+logosai resident run --once          # run what is due now; `run` keeps going
+logosai resident goals               # status, runs, failures in a row
+logosai resident journal
+```
+
+- You add goals. The agent can only propose one (`Resident.propose_goal`), and a proposed goal
+  does not run until `logosai resident approve <id>`.
+- A run counts as done only if it is not a failure, its evaluation (when the orchestrator gives
+  one) passed, and it carries an answer. An executor exception is a failed run, not a crash.
+- One tick runs at most 3 goals; a goal that fails 3 times in a row is paused until
+  `logosai resident resume <id>`. Minimum interval 60 seconds.
+- State: `~/.logosai/resident/<name>/goals.json` and `journal.jsonl` (`LOGOSAI_RESIDENT_DIR`).
+- From code, pass any `async (goal_text) -> result` as the executor:
+  `Resident("desk", executor=my_agent.process)`. `notify=` is optional and off by default.
+
+### Playbooks — procedures an agent proposes and you approve
+
+An agent that found a working procedure can write it down. The note changes nothing until
+you approve it:
+
+```python
+agent.propose_playbook(
+    "fx-fallback", "What to do when the rate API fails",
+    "1. Call the rate API\n2. On failure use the cached rate and state its timestamp",
+    evidence="trace 4f2a: API 503, cached answer accepted",
+)
+```
+
+```bash
+logosai playbook list
+logosai playbook show fx-fallback --agent currency_agent
+logosai playbook approve fx-fallback --agent currency_agent
+export LOGOSAI_PLAYBOOKS=true      # agents read approved playbooks only when this is on
+```
+
+With the switch on, `run_with_tools` adds one line per approved playbook to the system prompt
+and a `playbook_view` tool; the body is loaded only when the model asks for it. Limits: body
+2,000 characters, description 200, 30 playbooks per agent, 3,000 characters of index. A playbook
+that fails twice and succeeds in fewer than half of its recorded outcomes is switched off
+(`agent.record_playbook_outcome(name, success)` — the tool loop does not record outcomes for you).
+Files live in `~/.logosai/playbooks/<agent_id>/<name>/SKILL.md` (`LOGOSAI_PLAYBOOKS_DIR` to move
+them), with `name` and `description` front matter. The store does not check that a procedure is
+correct; approval is your judgement.
+
 
 **Capabilities**: Tool Use · ReAct · Memory (embedding search) · Goal Decomposition · Streaming · Structured Output · Error Recovery · Context Management
 

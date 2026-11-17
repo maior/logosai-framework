@@ -237,7 +237,7 @@ class AgentRegistry:
             self.initialize()
         return list(self._agents.keys())
 
-    def build_prompt_context(self, include_schema: bool = False) -> str:
+    def build_prompt_context(self, include_schema: bool = False, compact: bool = False) -> str:
         """
         Build context string for Query Planner LLM prompt.
 
@@ -246,6 +246,14 @@ class AgentRegistry:
 
         Args:
             include_schema: Whether to include I/O schema details
+            compact: Leave out the lines that say nothing — a name equal to the id, an empty
+                capability or tag line, the default query → text schema. The id, the whole
+                description (exclusion clauses are routing rules), capabilities and tags stay.
+                Tags are kept on purpose: in a planner regression run without them, a weather
+                comparison was routed to a numeric-analysis agent 7 times in 8 (1 in 8 with the
+                full form). Even this form moved plans, so it is off unless a caller asks.
+                The default form is unchanged: planners shift when the listing changes,
+                so switch only after measuring (ontology/scripts/plan_regression.py).
 
         Returns:
             Formatted string describing available agents
@@ -257,6 +265,9 @@ class AgentRegistry:
         lines = ["# 사용 가능한 에이전트 목록\n"]
 
         for agent in sorted(agents, key=lambda a: -a.priority):
+            if compact:
+                lines.extend(self._compact_block(agent, include_schema))
+                continue
             lines.append(f"## {agent.agent_id}")
             lines.append(f"- 이름: {agent.name}")
             lines.append(f"- 설명: {agent.description}")
@@ -279,6 +290,30 @@ class AgentRegistry:
             lines.append("")
 
         return "\n".join(lines)
+
+    @staticmethod
+    def _compact_block(agent: AgentRegistryEntry, include_schema: bool) -> List[str]:
+        block = [f"## {agent.agent_id}"]
+        if agent.name and agent.name != agent.agent_id:
+            block.append(f"- 이름: {agent.name}")
+        block.append(f"- 설명: {agent.description}")
+        capabilities = ', '.join(
+            c if isinstance(c, str) else (c.get('name', str(c)) if isinstance(c, dict) else str(c))
+            for c in agent.capabilities or []
+        )
+        if capabilities:
+            block.append(f"- 능력: {capabilities}")
+        tags = ', '.join(
+            t if isinstance(t, str) else (t.get('name', str(t)) if isinstance(t, dict) else str(t))
+            for t in agent.tags or []
+        )
+        if tags:
+            block.append(f"- 태그: {tags}")
+        schema = (agent.schema.input_type, agent.schema.output_type)
+        if include_schema and schema != ("query", "text"):
+            block.append(f"- 입출력: {schema[0]} → {schema[1]}")
+        block.append("")
+        return block
 
     def build_agents_dict(self) -> Dict[str, Dict[str, Any]]:
         """

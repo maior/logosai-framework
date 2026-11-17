@@ -9,6 +9,7 @@ Usage:
 """
 
 import argparse
+from datetime import datetime
 import asyncio
 import json
 import os
@@ -145,6 +146,110 @@ def cmd_mcp(args):
     asyncio.run(serve_stdio(bridge))
 
 
+def cmd_playbook(args):
+    """Review the procedure notes agents proposed. Approval happens here, by a person."""
+    from logosai.playbooks import PlaybookRejected, PlaybookStore
+    store = PlaybookStore()
+    try:
+        if args.action == "list":
+            agents = [args.agent] if args.agent else (
+                sorted(d.name for d in store.root.iterdir() if d.is_dir()) if store.root.is_dir() else [])
+            rows = [pb for a in agents for pb in store.list(a)]
+            if not rows:
+                print(f"No playbooks in {store.root}")
+            for pb in rows:
+                print(f"{pb.status:9} {pb.agent_id}/{pb.name}  used {pb.uses}, ok {pb.successes}, failed {pb.failures}"
+                      f"  — {pb.description}")
+            return 0
+        if not (args.agent and args.name):
+            print("--agent and a playbook name are required", file=sys.stderr)
+            return 2
+        if args.action == "show":
+            pb = next((p for p in store.list(args.agent) if p.name == args.name), None)
+            if pb is None:
+                raise PlaybookRejected(f"no playbook {args.name!r} for {args.agent}")
+            print(f"{pb.agent_id}/{pb.name}  [{pb.status}]\n{pb.description}\nevidence: {pb.evidence}\n\n{pb.body}")
+        elif args.action == "approve":
+            by = args.by or os.environ.get("USER", "")
+            pb = store.approve(args.agent, args.name, by=by)
+            print(f"approved {pb.agent_id}/{pb.name} (by {pb.approved_by}). "
+                  "Agents read it only when LOGOSAI_PLAYBOOKS=true.")
+        elif args.action == "disable":
+            pb = store.disable(args.agent, args.name)
+            print(f"disabled {pb.agent_id}/{pb.name}")
+        return 0
+    except PlaybookRejected as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+
+def _seconds(text: str) -> int:
+    """'90', '30m', '2h', '1d' -> seconds."""
+    text = (text or "").strip().lower()
+    unit = {"s": 1, "m": 60, "h": 3600, "d": 86400}.get(text[-1:], None)
+    return int(float(text[:-1]) * unit) if unit else int(text)
+
+
+def cmd_resident(args):
+    """A long-lived agent: standing goals, a schedule, a journal. Goals are yours to add and approve."""
+    from logosai.resident import Resident, ResidentRejected, ResidentStore, default_root, orchestrator_executor
+    store = ResidentStore(default_root(args.name))
+    by = args.by or os.environ.get("USER", "")
+    try:
+        if args.action == "add":
+            if not args.value or not args.every:
+                print('usage: logosai resident add "goal text" --every 1h', file=sys.stderr)
+                return 2
+            g = store.add_goal(args.value, _seconds(args.every), by=by)
+            print(f"added {g.id}: every {g.every_seconds}s — {g.text}")
+        elif args.action == "goals":
+            goals = store.goals()
+            if not goals:
+                print(f"No goals in {store.root}")
+            for g in goals:
+                last = "-" if g.last_ok is None else ("ok" if g.last_ok else "failed")
+                print(f"{g.status:8} {g.id}  every {g.every_seconds}s  runs {g.runs}  last {last}"
+                      f"  failures in a row {g.consecutive_failures}  — {g.text}"
+                      + (f"  (proposed: {g.reason})" if g.status == "proposed" else ""))
+        elif args.action in ("approve", "pause", "resume", "remove"):
+            if not args.value:
+                print("a goal id is required", file=sys.stderr)
+                return 2
+            if args.action == "approve":
+                store.approve_goal(args.value, by=by)
+            elif args.action == "pause":
+                store.pause_goal(args.value)
+            elif args.action == "resume":
+                store.resume_goal(args.value, by=by)
+            else:
+                store.remove_goal(args.value)
+            print(f"{args.action}: {args.value}")
+        elif args.action == "journal":
+            for e in store.journal(last=args.last):
+                when = datetime.fromtimestamp(e.get("ts", 0)).strftime("%m-%d %H:%M")
+                mark = "ok    " if e.get("ok") else "FAILED"
+                print(f"{when} {e.get('event', 'run'):12} {mark} {e.get('goal_id', '')}  "
+                      f"{(e.get('reason') or e.get('answer') or '')[:120]}".replace("\n", " "))
+        elif args.action == "run":
+            resident = Resident(args.name, orchestrator_executor(args.url, email=args.email), store=store)
+            if args.once:
+                entries = asyncio.run(resident.tick())
+                for e in entries:
+                    print(f"{'ok' if e['ok'] else 'FAILED'} {e['goal_id']}  {(e['reason'] or e['answer'])[:160]}"
+                          .replace("\n", " "))
+                print(f"{len(entries)} goal(s) run")
+                return 0 if all(e["ok"] for e in entries) else 1
+            print(f"resident '{args.name}' → {args.url}  (goals in {store.root}; Ctrl-C to stop)", file=sys.stderr)
+            try:
+                asyncio.run(resident.run_forever(poll_seconds=args.poll))
+            except KeyboardInterrupt:
+                pass
+        return 0
+    except (ResidentRejected, ValueError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="logosai",
@@ -182,6 +287,43 @@ def main():
     p_mcp.add_argument("--agents", default="", help="Comma-separated agent ids to allow. Empty allows all")
     p_mcp.add_argument("--timeout", type=float, default=300.0, help="Agent execution timeout (seconds)")
 
+    # playbook
+    p_pb = sub.add_parser(
+        "playbook", help="Review procedure notes proposed by agents",
+        description="Agents can propose a procedure that worked; it reaches no prompt until you approve it here.\n"
+                    "  logosai playbook list\n"
+                    "  logosai playbook show fx-fallback --agent currency_agent\n"
+                    "  logosai playbook approve fx-fallback --agent currency_agent",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    p_pb.add_argument("action", choices=["list", "show", "approve", "disable"])
+    p_pb.add_argument("name", nargs="?", help="playbook name")
+    p_pb.add_argument("--agent", help="agent id")
+    p_pb.add_argument("--by", help="approver name (default: $USER)")
+
+    # resident
+    p_res = sub.add_parser(
+        "resident", help="A long-lived agent with standing goals and a journal",
+        description="One agent that stays: it holds your goals, runs each when due through an orchestrator,\n"
+                    "and journals every run. It proposes goals; only you add or approve them.\n"
+                    '  logosai resident add "Summarize today\'s USD/KRW rate" --every 1d\n'
+                    "  logosai resident goals\n"
+                    "  logosai resident run --once        # run what is due now\n"
+                    "  logosai resident run               # keep running\n"
+                    "  logosai resident journal",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    p_res.add_argument("action", choices=["add", "goals", "approve", "pause", "resume", "remove", "journal", "run"])
+    p_res.add_argument("value", nargs="?", help="goal text (add) or goal id")
+    p_res.add_argument("--every", help="interval: 30m, 2h, 1d or seconds (minimum 60s)")
+    p_res.add_argument("--name", default="default", help="resident name (state directory)")
+    p_res.add_argument("--by", help="your name (default: $USER)")
+    p_res.add_argument("--url", default=os.environ.get("LOGOSAI_ORCHESTRATOR_URL", "http://localhost:8090"),
+                       help="orchestrator URL (default: $LOGOSAI_ORCHESTRATOR_URL or http://localhost:8090)")
+    p_res.add_argument("--email", default=os.environ.get("LOGOSAI_RESIDENT_EMAIL", ""),
+                       help="user the runs belong to (default: $LOGOSAI_RESIDENT_EMAIL)")
+    p_res.add_argument("--once", action="store_true", help="run what is due and exit")
+    p_res.add_argument("--poll", type=float, default=30.0, help="seconds between checks")
+    p_res.add_argument("--last", type=int, default=20, help="journal entries to show")
+
     args = parser.parse_args()
 
     if args.command == "init":
@@ -194,6 +336,10 @@ def main():
         cmd_agents(args)
     elif args.command == "mcp":
         cmd_mcp(args)
+    elif args.command == "playbook":
+        sys.exit(cmd_playbook(args))
+    elif args.command == "resident":
+        sys.exit(cmd_resident(args))
     else:
         parser.print_help()
 

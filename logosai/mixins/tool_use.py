@@ -12,6 +12,7 @@ agent.py에서 분리. 사용하는 인스턴스 변수:
 from __future__ import annotations
 
 import asyncio
+import os
 import logging
 from typing import Dict, Any, Optional, List, TYPE_CHECKING
 
@@ -163,6 +164,18 @@ class ToolUseMixin:
         sys_content = system_prompt or ""
         if memory_context:
             sys_content += f"\n\n{memory_context}"
+        # Approved playbooks: one line each in the prompt, the body only when the model asks.
+        # Empty unless LOGOSAI_PLAYBOOKS is on and a person approved something for this agent.
+        playbook_context = self.playbook_context() if hasattr(self, "playbook_context") else ""
+        if playbook_context:
+            from .playbook import PLAYBOOK_TOOL
+            sys_content += f"\n\n{playbook_context}"
+            tools = list(tools) + [{
+                "name": PLAYBOOK_TOOL,
+                "description": "Read the full text of an approved playbook by name.",
+                "parameters": {"name": {"type": "string", "description": "playbook name from the list"}},
+            }]
+            tool_executors = {**tool_executors, PLAYBOOK_TOOL: self.playbook_view}
         if sys_content:
             messages.append({"role": "system", "content": sys_content})
         messages.append({"role": "user", "content": query})
@@ -173,6 +186,15 @@ class ToolUseMixin:
 
         # Tool use loop
         response = None
+        llm_error = None          # 모델 호출이 실패한 사유 — 실패를 성공으로 돌려주지 않는다
+        tool_called = False
+        first_answer = ""
+        # 도구를 줬는데 첫 답에 도구 호출이 없으면 한 번 되묻는다. 실모델이 "조회하겠습니다" 라고만
+        # 쓰고 끝낸 것이 4회 중 3회였다(2026-11-17). 말의 내용으로는 판정하지 않는다 — 구조(도구가 있고,
+        # 아직 하나도 안 불렀다)만 본다. 도구가 필요 없던 답은 호출이 한 번 더 든다. 끄려면
+        # LOGOSAI_TOOL_LOOP_CONFIRM=false.
+        confirm_pending = bool(tools) and str(os.environ.get("LOGOSAI_TOOL_LOOP_CONFIRM", "true")).strip().lower() \
+            not in ("0", "false", "no", "off")
         for iteration in range(max_iterations):
             messages = ctx_mgr.fit_messages(messages)
 
@@ -185,14 +207,28 @@ class ToolUseMixin:
                 raise  # 예산 초과는 '실패한 LLM 호출'이 아니다 — 삼키면 하네스 차단이 정상 답으로 둔갑한다
             except (asyncio.TimeoutError, Exception) as e:
                 self.logger.warning(f"Tool loop LLM call failed (iter {iteration}): {e}")
+                llm_error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
                 break
 
             if not response.has_tool_calls:
+                if confirm_pending and not tool_called:
+                    confirm_pending = False
+                    names = ", ".join(t["name"] for t in tools)
+                    first_answer = response.content or ""
+                    messages.append({"role": "assistant", "content": first_answer})
+                    messages.append({"role": "user", "content": (
+                        f"[Check] Tools available: {names}. If answering needs one of them, call it now. "
+                        "If not, reply with your final answer.")})
+                    continue
+                # 되물은 뒤에도 도구를 안 불렀으면 처음 답이 답이다. 되물음은 도구를 부를 기회일 뿐이고,
+                # 두 번째 문장을 쓰면 멀쩡한 직접 답이 나빠졌다(실모델 3/3: "모릅니다" → "무엇을 도와드릴까요?").
+                answer = first_answer if (first_answer.strip() and not tool_called) else response.content
                 return AgentResponse(
                     type=AgentResponseType.SUCCESS,
-                    content={"answer": response.content, "iterations": iteration + 1},
+                    content={"answer": answer, "iterations": iteration + 1},
                     message="Tool use completed",
                 )
+            tool_called = True
 
             for tc in response.tool_calls:
                 executor = tool_executors.get(tc.name)
@@ -247,8 +283,13 @@ class ToolUseMixin:
                 messages.append({"role": "assistant", "content": f"[Tool call: {tc.name}({tc.args})]"})
                 messages.append({"role": "user", "content": f"[Tool result: {tc.name}] {tool_result_str}"})
 
+        # 여기까지 왔으면 최종 답이 없다 — 모델 호출이 실패했거나 반복 한도 안에 끝내지 못했다.
+        # 예전엔 둘 다 SUCCESS 로 돌려줘서 호출자와 관측이 실패를 볼 수 없었다.
+        reason = (f"model call failed: {llm_error}" if llm_error
+                  else f"no final answer within {max_iterations} iterations")
         return AgentResponse(
-            type=AgentResponseType.SUCCESS,
-            content={"answer": response.content if response else "도구 실행 결과를 종합할 수 없습니다.", "iterations": max_iterations},
-            message=f"Max iterations ({max_iterations}) reached",
+            type=AgentResponseType.ERROR,
+            content={"answer": "", "error": reason, "iterations": max_iterations,
+                     "partial": (response.content if response else "") or ""},
+            message=reason,
         )

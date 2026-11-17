@@ -433,7 +433,12 @@ async def test_mixin_ordinary_exception_still_handled_as_before(env, method):
     r = await a.process("q")
     assert a._llm.n == 1                     # 대조군: 호출까지는 갔다
     assert "harness budget" not in str(r.message)
-    assert "reached" in str(r.message)       # 예전처럼 루프를 끝내고 정상 응답 모양
+    if method == "run_with_tools":
+        # 2026-11-17: 모델 호출 실패를 'Max iterations reached' SUCCESS 로 돌려주지 않는다
+        # (tests/test_tool_loop_honesty.py). 예산 초과와는 여전히 다른 길이다.
+        assert "model call failed" in str(r.message) and "provider 500" in str(r.message)
+    else:
+        assert "reached" in str(r.message)   # 예전처럼 루프를 끝내고 정상 응답 모양
     assert env.events == []
 
 

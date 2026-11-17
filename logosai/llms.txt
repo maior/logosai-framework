@@ -60,6 +60,26 @@ print(result.content["answer"])
 To report a failure, return `AgentResponse.error(...)`. Don't return success with an error
 message inside: orchestration treats it as success and passes the text on to the next agent.
 
+### Resident (a long-lived agent with goals and a journal)
+
+`from logosai.resident import Resident, ResidentStore, orchestrator_executor`.
+`Resident(name, executor)` runs due goals with `await resident.tick()` or `run_forever()`.
+The executor is any `async (goal_text) -> result`. Goals are added by a person
+(`store.add_goal(text, every_seconds, by=...)` or `logosai resident add`); the agent may only
+`propose_goal(text, every_seconds, reason)`. A run is journaled as failed when the result is an
+error, its `evaluation.passed` is false, it has no answer, or the executor raised.
+`run_with_tools` now returns an ERROR response when the model call fails or the iteration limit
+is reached without a final answer; check `response.type`.
+
+### Playbooks (procedure notes, human-approved)
+
+`agent.propose_playbook(name, description, body, evidence)` stores a procedure as `proposed`.
+It reaches no prompt until a person runs `logosai playbook approve <name> --agent <id>` and
+`LOGOSAI_PLAYBOOKS=true` is set. Then `run_with_tools` lists approved playbooks (one line each)
+and serves a body through the `playbook_view` tool. Agents cannot approve. Names are lowercase
+slugs; body ≤ 2,000 characters; `evidence` is required. Report results with
+`agent.record_playbook_outcome(name, success)`.
+
 ## 3. Multi-agent workflow — `logosai.orchestration`
 
 The pieces:

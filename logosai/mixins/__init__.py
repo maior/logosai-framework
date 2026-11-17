@@ -7,6 +7,7 @@ from .planning import PlanningMixin
 from .multi_agent import MultiAgentMixin
 from .http_tool import HttpToolMixin
 from .standard_export import StandardExportMixin
+from .playbook import PlaybookMixin
 
 __all__ = [
     "ToolUseMixin",
@@ -16,4 +17,5 @@ __all__ = [
     "MultiAgentMixin",
     "HttpToolMixin",
     "StandardExportMixin",
+    "PlaybookMixin",
 ]
