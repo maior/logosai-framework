@@ -39,6 +39,8 @@ MAX_GOALS = 50
 MAX_TEXT = 2000
 ANSWER_IN_JOURNAL = 2000          # characters of the answer kept per entry
 GOAL_STATUSES = ("proposed", "active", "paused")
+GROWTH_STATUSES = ("proposed", "approved", "built", "failed", "rejected")
+EVALUATION_FAILED = "evaluation did not pass"    # prefix of the reason for an answer that was judged wrong
 
 Executor = Callable[[str], Awaitable[Any]]
 Notify = Callable[[Dict[str, Any]], Awaitable[None]]
@@ -61,6 +63,21 @@ class Goal:
     consecutive_failures: int = 0
     last_ok: Optional[bool] = None
     last_run: float = 0.0
+
+
+@dataclass
+class GrowthRequest:
+    """A request for a new agent, raised when a goal kept getting answers that failed evaluation."""
+    id: str
+    goal_id: str
+    goal: str
+    reason: str
+    evidence: List[Dict[str, Any]]    # the failed runs: {"ts", "reason", "answer"}
+    status: str = "proposed"
+    decided_by: str = ""
+    agent_id: str = ""
+    outcome: str = ""
+    retry_ok: Optional[bool] = None   # None until the goal has been run again after a build
 
 
 def default_root(name: str) -> Path:
@@ -145,6 +162,68 @@ class ResidentStore:
         tmp.write_text(json.dumps([asdict(g) for g in goals], ensure_ascii=False, indent=1), encoding="utf-8")
         tmp.replace(self.root / "goals.json")
 
+    # ── growth requests ──────────────────────────────────────────────────────
+
+    def growth(self) -> List[GrowthRequest]:
+        path = self.root / "growth.json"
+        if not path.is_file():
+            return []
+        return [GrowthRequest(**r) for r in json.loads(path.read_text(encoding="utf-8"))]
+
+    def growth_request(self, request_id: str) -> GrowthRequest:
+        for r in self.growth():
+            if r.id == request_id:
+                return r
+        raise ResidentRejected(f"no growth request {request_id!r}")
+
+    def propose_growth(self, goal: Goal, evidence: List[Dict[str, Any]]) -> GrowthRequest:
+        """Record that ``goal`` needs an agent that does not exist. Stored as ``proposed``; nothing is
+        built from it. A goal has one open request at a time — asking again returns that one."""
+        evidence = [e for e in (evidence or []) if str(e.get("reason") or "").strip()]
+        if not evidence:
+            raise ResidentRejected("a growth request needs the failed runs it is based on")
+        requests = self.growth()
+        for r in requests:
+            if r.goal_id == goal.id and r.status in ("proposed", "approved"):
+                return r
+        request = GrowthRequest(
+            id=uuid.uuid4().hex[:8], goal_id=goal.id, goal=goal.text,
+            reason=f"{len(evidence)} answers in a row failed evaluation; last: {evidence[-1]['reason']}"[:500],
+            evidence=[{"ts": e.get("ts"), "reason": str(e["reason"])[:500],
+                       "answer": str(e.get("answer") or "")[:500]} for e in evidence])
+        self._save_growth(requests + [request])
+        return request
+
+    def approve_growth(self, request_id: str, by: str) -> GrowthRequest:
+        return self._decide_growth(request_id, by, "approved")
+
+    def reject_growth(self, request_id: str, by: str) -> GrowthRequest:
+        return self._decide_growth(request_id, by, "rejected")
+
+    def _decide_growth(self, request_id: str, by: str, status: str) -> GrowthRequest:
+        if not (by or "").strip():
+            raise ResidentRejected("a decision on a growth request needs a name")
+        current = self.growth_request(request_id).status
+        if current != "proposed":
+            raise ResidentRejected(f"growth request {request_id} is {current}, not proposed")
+        return self._update_growth(request_id, status=status, decided_by=by.strip())
+
+    def _update_growth(self, request_id: str, **changes) -> GrowthRequest:
+        requests = self.growth()
+        for r in requests:
+            if r.id == request_id:
+                for key, value in changes.items():
+                    setattr(r, key, value)
+                self._save_growth(requests)
+                return r
+        raise ResidentRejected(f"no growth request {request_id!r}")
+
+    def _save_growth(self, requests: List[GrowthRequest]) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        tmp = self.root / "growth.json.tmp"
+        tmp.write_text(json.dumps([asdict(r) for r in requests], ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(self.root / "growth.json")
+
     # ── journal ──────────────────────────────────────────────────────────────
 
     def append_journal(self, entry: Dict[str, Any]) -> None:
@@ -183,7 +262,7 @@ def judge(result: Any) -> str:
     if isinstance(content, dict):
         evaluation = content.get("evaluation")
         if isinstance(evaluation, dict) and evaluation.get("passed") is False:
-            return f"evaluation did not pass: {evaluation.get('reason') or 'no reason given'}"[:500]
+            return f"{EVALUATION_FAILED}: {evaluation.get('reason') or 'no reason given'}"[:500]
     if not _answer_of(result):
         return "the run returned no answer"
     return ""
@@ -209,19 +288,28 @@ class Resident:
         entries = []
         for goal in due:
             entries.append(await self._run(goal))
+        if entries:
+            await _flush()
         return entries
 
     async def _run(self, goal: Goal) -> Dict[str, Any]:
         started = self._clock()
+        wall = time.time()
+        span = _open_span(self.name, goal)          # the executor runs inside it, so its work joins this trace
+        reason, answer = "cancelled", ""
         try:
-            result = await self.executor(goal.text)
-            reason = judge(result)
-            answer = _answer_of(result)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:                      # an executor that raised is a failed run, not a dead resident
-            reason, answer = f"{type(e).__name__}: {e}", ""
+            try:
+                result = await self.executor(goal.text)
+                reason = judge(result)
+                answer = _answer_of(result)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:                  # an executor that raised is a failed run, not a dead resident
+                reason, answer = f"{type(e).__name__}: {e}", ""
+        finally:                                    # closed on every path — an open span is a trace with no root
+            _close_span(span, ok=not reason, text=reason or answer)
         ok = not reason
+        await _report_run(span, self.name, goal, ok, reason, (time.time() - wall) * 1000)
         failures = 0 if ok else goal.consecutive_failures + 1
         paused = not ok and failures >= self.pause_after_failures
         self.store._update(goal.id, runs=goal.runs + 1, last_ok=ok, last_run=started,
@@ -238,7 +326,29 @@ class Resident:
                     "reason": f"failed {failures} times in a row; last: {reason}"}
             self.store.append_journal(note)
             await self._tell(note)
+            await _report_event("resident.goal_paused", self.name,
+                                {"goal_id": goal.id, "goal": goal.text, "failures": failures, "reason": reason})
+            await self._ask_for_growth(goal, failures)
         return entry
+
+    async def _ask_for_growth(self, goal: Goal, failures: int) -> None:
+        """If every run of the streak produced an answer that failed evaluation, record a growth request.
+        A streak with an outage in it is not evidence that an agent is missing."""
+        runs = [e for e in self.store.journal(last=500)
+                if e.get("event") == "run" and e.get("goal_id") == goal.id][-failures:]
+        if len(runs) < failures or not all(str(e.get("reason") or "").startswith(EVALUATION_FAILED) for e in runs):
+            return
+        before = {r.id for r in self.store.growth()}
+        request = self.store.propose_growth(goal, runs)
+        if request.id in before:
+            return
+        note = {"event": "growth_proposed", "ts": self._clock(), "resident": self.name, "goal_id": goal.id,
+                "goal": goal.text, "ok": False, "request_id": request.id, "reason": request.reason}
+        self.store.append_journal(note)
+        await self._tell(note)
+        await _report_event("resident.growth_proposed", self.name,
+                            {"goal_id": goal.id, "goal": goal.text, "request_id": request.id,
+                             "reason": request.reason})
 
     async def _tell(self, entry: Dict[str, Any]) -> None:
         if self.notify is None:
@@ -250,15 +360,171 @@ class Resident:
         except Exception as e:                      # the channel being down must not stop the work or hide it
             self.store.append_journal({"event": "notify_failed", "ts": self._clock(), "resident": self.name,
                                        "goal_id": entry.get("goal_id"), "reason": f"{type(e).__name__}: {e}"})
+            await _report_event("resident.notify_failed", self.name,
+                                {"goal_id": entry.get("goal_id"), "reason": f"{type(e).__name__}: {e}"})
 
-    async def run_forever(self, poll_seconds: float = 30.0, stop: Optional[asyncio.Event] = None) -> None:
+    async def run_forever(self, poll_seconds: float = 30.0, stop: Optional[asyncio.Event] = None,
+                          heartbeat: Optional[os.PathLike] = None) -> None:
+        """Tick until stopped. With ``heartbeat``, each cycle rewrites that file with this process's pid —
+        a supervisor reads "pid alive and file fresh" as running, so a resident whose loop has stopped
+        turning is told apart from one that is merely idle."""
         stop = stop or asyncio.Event()
         while not stop.is_set():
+            if heartbeat is not None:
+                try:
+                    Path(heartbeat).parent.mkdir(parents=True, exist_ok=True)
+                    Path(heartbeat).write_text(f"{os.getpid()}\n", encoding="utf-8")
+                except OSError:
+                    pass                            # being unobservable must not stop the work
             await self.tick()
             try:
                 await asyncio.wait_for(stop.wait(), timeout=poll_seconds)
             except asyncio.TimeoutError:
                 pass
+
+
+# ── observability ─────────────────────────────────────────────────────────────
+# One span per run (the root of that run's trace), one execution row keyed by the span, and an
+# event only where something changed state. All of it goes through pulse_client, which sends
+# nothing unless this machine opted in — and none of it may fail or delay a run.
+
+def _agent_id(name: str) -> str:
+    return f"resident:{name}"
+
+
+def _open_span(name: str, goal: Goal):
+    try:
+        from .utils.trace_span import TraceSpan
+        return TraceSpan.start(name="resident.run", agent_id=_agent_id(name), input_text=goal.text,
+                               stage="ingress", execution_root=True,      # a stage Pulse's journey view knows
+                               metadata={"kind": "resident_run", "resident": name, "goal_id": goal.id,
+                                         "every_seconds": goal.every_seconds})
+    except Exception:
+        return None
+
+
+def _close_span(span, ok: bool, text: str) -> None:
+    if span is None:
+        return
+    try:
+        span.end(success=ok, output=text or "")
+    except Exception:
+        pass
+
+
+async def _report_run(span, name: str, goal: Goal, ok: bool, reason: str, duration_ms: float) -> None:
+    if span is None:
+        return
+    try:
+        from .utils.pulse_client import send_execution
+        await send_execution(agent_id=_agent_id(name), agent_name=name, query=goal.text, success=ok,
+                             duration_ms=duration_ms, error_message=reason or "", execution_id=span.id,
+                             metadata={"trace_id": span.trace_id, "kind": "resident_run",
+                                       "resident": name, "goal_id": goal.id})
+    except Exception:
+        pass
+
+
+async def _report_event(event_type: str, name: str, payload: Dict[str, Any]) -> None:
+    try:
+        from .utils.pulse_client import send_event
+        await send_event(event_type, source="resident", agent_id=_agent_id(name), severity="warning",
+                         payload={"resident": name, **payload})
+    except Exception:
+        pass
+
+
+async def _flush() -> None:
+    try:
+        from .utils.pulse_client import flush
+        await flush()
+    except Exception:
+        pass
+
+
+# ── growth ────────────────────────────────────────────────────────────────────
+
+Builder = Callable[[str, str], Awaitable[Dict[str, Any]]]
+
+
+async def grow(store: ResidentStore, request_id: str, by: str, builder: Builder,
+               executor: Executor, name: str = "") -> GrowthRequest:
+    """A person approves a growth request: build the agent, run the goal once more, journal both.
+
+    ``builder(goal_text, reason)`` returns ``{"ok", "agent_id", "error"}``. The goal is resumed only
+    if the run after the build passes; otherwise it stays paused and the request says why."""
+    request = store.approve_growth(request_id, by)
+    base = {"ts": store._clock(), "resident": name, "goal_id": request.goal_id, "goal": request.goal,
+            "request_id": request.id, "by": request.decided_by}
+    try:
+        built = await builder(request.goal, request.reason)
+        if not isinstance(built, dict):
+            built = {"ok": False, "error": "the builder returned nothing usable"}
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        built = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+    agent_id = str(built.get("agent_id") or "")
+    if not built.get("ok") or not agent_id:
+        error = str(built.get("error") or "no agent was built")[:500]
+        request = store._update_growth(request.id, status="failed", outcome=error)
+        store.append_journal({**base, "event": "growth_failed", "ok": False, "reason": error})
+        await _report_event("resident.growth_failed", name, {"request_id": request.id, "reason": error})
+        return request
+    try:
+        result = await executor(request.goal)
+        reason, answer = judge(result), _answer_of(result)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        reason, answer = f"{type(e).__name__}: {e}", ""
+    ok = not reason
+    request = store._update_growth(
+        request.id, status="built", agent_id=agent_id, retry_ok=ok,
+        outcome="the goal passed after the build" if ok else f"the goal still fails: {reason}"[:500])
+    store.append_journal({**base, "event": "growth_result", "ok": ok, "agent_id": agent_id,
+                          "before": request.reason, "after": (reason or answer)[:ANSWER_IN_JOURNAL],
+                          "reason": reason})
+    await _report_event("resident.growth_result", name,
+                        {"request_id": request.id, "agent_id": agent_id, "ok": ok, "reason": reason})
+    if ok and any(g.id == request.goal_id for g in store.goals()):
+        store.resume_goal(request.goal_id, by=request.decided_by)
+    await _flush()
+    return request
+
+
+def growth_outcome(data: Any) -> Dict[str, Any]:
+    """What the orchestrator's reply to a growth request means. Only a newly created agent counts as
+    built — if an equivalent agent already exists, a new one would not change the answer."""
+    if not isinstance(data, dict):
+        return {"ok": False, "agent_id": "", "promoted": False, "error": "unreadable reply"}
+    agent_id = str(data.get("agent_id") or "")
+    ok = bool(data.get("created")) and bool(agent_id)
+    error = ""
+    if not ok:
+        error = (f"an equivalent agent already exists: {data['reused']}" if data.get("reused")
+                 else str(data.get("error") or "no agent was created"))
+    return {"ok": ok, "agent_id": agent_id, "promoted": bool(data.get("promoted")), "error": error}
+
+
+def orchestrator_builder(base_url: str = "http://localhost:8090", email: str = "",
+                         timeout: float = 900.0) -> Builder:
+    """A builder that asks a Logos orchestrator to create the agent (``/api/v1/growth/agents``).
+    The orchestrator checks that ``email`` may do this; the resident's own identity may not."""
+    async def build(goal_text: str, reason: str) -> Dict[str, Any]:
+        import aiohttp
+        headers = {"X-User-Email": email} if email else {}
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
+            async with session.post(base_url.rstrip("/") + "/api/v1/growth/agents",
+                                    json={"query": goal_text, "reason": reason}, headers=headers) as resp:
+                text = await resp.text()
+                if resp.status != 200:
+                    return {"ok": False, "error": f"orchestrator returned HTTP {resp.status}: {text[:200]}"}
+        try:
+            return growth_outcome(json.loads(text))
+        except ValueError:
+            return growth_outcome(None)
+    return build
 
 
 # ── executors ─────────────────────────────────────────────────────────────────
@@ -304,15 +570,29 @@ def parse_orchestrator_stream(text: str) -> Dict[str, Any]:
     return out
 
 
+def orchestrator_request(goal_text: str, email: str = "") -> Dict[str, Any]:
+    """The request body for one goal. Inside a run it names the run's trace, so the orchestrator's
+    planning and agent spans hang under the resident's span instead of starting a trace of their own."""
+    body: Dict[str, Any] = {"query": goal_text}
+    if email:
+        body["email"] = email
+    try:
+        from .utils.trace_span import get_current_span_id, get_current_trace_id
+        trace_id, span_id = get_current_trace_id(), get_current_span_id()
+        if trace_id and span_id:
+            body["context"] = {"trace": {"trace_id": trace_id, "parent_id": span_id}}
+    except Exception:
+        pass
+    return body
+
+
 def orchestrator_executor(base_url: str = "http://localhost:8090", email: str = "",
                           timeout: float = 300.0) -> Executor:
     """An executor that sends each goal to a Logos orchestrator (``/api/v1/chat/stream``) — planning,
     agent selection and evaluation happen there. ``email`` identifies the user the runs belong to."""
     async def run(goal_text: str) -> Dict[str, Any]:
         import aiohttp
-        payload = {"query": goal_text}
-        if email:
-            payload["email"] = email
+        payload = orchestrator_request(goal_text, email)
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
             async with session.post(base_url.rstrip("/") + "/api/v1/chat/stream", json=payload) as resp:
                 text = await resp.text()

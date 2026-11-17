@@ -375,6 +375,18 @@ def _fire_and_forget(coro, endpoint: str = "", data: dict = None) -> None:
         _record_failure(f"{type(e).__name__}: {e} ({endpoint or 'unknown'})")
 
 
+async def flush(timeout: float = 5.0) -> None:
+    """배경 전송이 끝나기를 기다린다. 곧 끝나는 프로세스(`logosai resident run --once` 등)가 부른다 —
+    부르지 않으면 루프가 닫히면서 마지막 span 이 보내지지 않은 채 사라진다. 실패해도 올리지 않는다."""
+    pending = [t for t in _BG_TASKS if not t.done()]
+    if not pending:
+        return
+    try:
+        await asyncio.wait(pending, timeout=timeout)
+    except Exception:
+        pass
+
+
 def send_event_bg(event_type: str, **kwargs) -> None:
     """Background send. 동기 코드(CircuitBreaker 등)에서 사용."""
     try:

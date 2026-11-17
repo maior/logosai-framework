@@ -173,6 +173,11 @@ class LLMMessage:
     content: str
     name: Optional[str] = None
     function_call: Optional[Dict[str, Any]] = None
+    # 도구 대화 이력 (2026-11-17): assistant 는 tool_calls=[{name,args,id}], 결과는 role="tool" +
+    # name + tool_call_id. raw 는 제공사가 준 모델 턴 그대로(Gemini 서명 보존용) — 같은 제공사만 쓴다.
+    tool_calls: Optional[List[Any]] = None
+    tool_call_id: Optional[str] = None
+    raw: Optional[Any] = None
 
 
 @dataclass
@@ -226,6 +231,7 @@ class LLMResponse:
     metadata: Optional[Dict[str, Any]] = None
     raw_response: Optional[Any] = None
     tool_calls: Optional[List['ToolCall']] = None  # LLM이 호출을 요청한 도구들
+    assistant_turn: Optional[Any] = None  # 제공사 원형의 모델 턴 — 도구 이력으로 되돌려 보낼 때 쓴다
 
     @property
     def has_tool_calls(self) -> bool:
@@ -234,6 +240,148 @@ class LLMResponse:
     def __str__(self) -> str:
         """문자열 표현 - content를 반환"""
         return self.content
+
+
+# ── 도구 대화 이력 → 제공사별 구조 ─────────────────────────────────────────────────
+# 과거 호출을 "[Tool call: f({...})]" 라는 글로 되먹이면 모델이 다음 호출도 글로 쓴다(실측 2026-11-17:
+# 6회 중 3~4회, 루프는 그 글을 최종 답으로 받았다). 호출·결과를 각 제공사의 구조로 되돌려 보낸다.
+# 짝이 맞는 것만 구조로 보낸다 — 문맥 정리가 호출만 지우고 결과를 남기면 제공사가 400 을 낸다.
+
+def _tc_fields(tc: Any):
+    if isinstance(tc, dict):
+        return tc.get("name", ""), tc.get("args") or {}, tc.get("id") or tc.get("name", "")
+    return getattr(tc, "name", ""), getattr(tc, "args", None) or {}, getattr(tc, "id", "") or getattr(tc, "name", "")
+
+
+def _paired_tool_ids(messages: List["LLMMessage"]) -> set:
+    """호출과 결과가 둘 다 남아 있는 id. 한 턴의 호출 중 하나라도 답이 없으면 그 턴 전체를 뺀다."""
+    called, paired = set(), set()
+    for m in messages:
+        if m.role == "assistant" and m.tool_calls:
+            called.update(_tc_fields(tc)[2] for tc in m.tool_calls)
+        elif m.role == "tool" and m.tool_call_id in called:
+            paired.add(m.tool_call_id)
+    for m in messages:
+        if m.role == "assistant" and m.tool_calls:
+            ids = {_tc_fields(tc)[2] for tc in m.tool_calls}
+            if not ids <= paired:
+                paired -= ids
+    return paired
+
+
+def _tool_result_text(m: "LLMMessage") -> str:
+    return f"[Tool result: {m.name or 'tool'}] {m.content}"
+
+
+def _calls_as_text(m: "LLMMessage") -> str:
+    """구조로 못 보내는 호출 — 프롬프트 폴백이 모델에게 요구하는 바로 그 JSON 모양으로."""
+    import json as _json
+    lines = [_json.dumps({"tool_call": {"name": n, "args": a}}, ensure_ascii=False)
+             for n, a, _ in (_tc_fields(tc) for tc in m.tool_calls)]
+    return "\n".join(lines + ([m.content] if m.content else []))
+
+
+def tool_history_text(messages: List["LLMMessage"]) -> List["LLMMessage"]:
+    """도구 구조를 모르는 호출용: 호출은 폴백 JSON, 결과는 user 글."""
+    out = []
+    for m in messages:
+        if m.role == "tool":
+            out.append(LLMMessage(role="user", content=_tool_result_text(m)))
+        elif m.role == "assistant" and m.tool_calls:
+            out.append(LLMMessage(role="assistant", content=_calls_as_text(m)))
+        else:
+            out.append(LLMMessage(role=m.role, content=m.content, name=m.name))
+    return out
+
+
+def tool_history_openai(messages: List["LLMMessage"]) -> List[Dict[str, Any]]:
+    import json as _json
+    paired, out = _paired_tool_ids(messages), []
+    for m in messages:
+        if m.role == "assistant" and m.tool_calls:
+            calls = [_tc_fields(tc) for tc in m.tool_calls]
+            if all(i in paired for _, _, i in calls):
+                out.append({"role": "assistant", "content": m.content or None, "tool_calls": [
+                    {"id": i, "type": "function",
+                     "function": {"name": n, "arguments": _json.dumps(a, ensure_ascii=False)}}
+                    for n, a, i in calls]})
+            else:
+                out.append({"role": "assistant", "content": _calls_as_text(m)})
+        elif m.role == "tool":
+            if m.tool_call_id in paired:
+                out.append({"role": "tool", "tool_call_id": m.tool_call_id, "content": m.content})
+            else:
+                out.append({"role": "user", "content": _tool_result_text(m)})
+        else:
+            out.append({"role": m.role, "content": m.content})
+    return out
+
+
+def tool_history_anthropic(messages: List["LLMMessage"]):
+    """→ (system 문자열 또는 None, messages). 연달은 결과는 한 user 턴의 tool_result 블록들."""
+    paired, out = _paired_tool_ids(messages), []
+    system_parts = [m.content for m in messages if m.role == "system"]
+    for m in messages:
+        if m.role == "system":
+            continue
+        if m.role == "assistant" and m.tool_calls:
+            calls = [_tc_fields(tc) for tc in m.tool_calls]
+            if all(i in paired for _, _, i in calls):
+                blocks = ([{"type": "text", "text": m.content}] if m.content else []) + [
+                    {"type": "tool_use", "id": i, "name": n, "input": a} for n, a, i in calls]
+                out.append({"role": "assistant", "content": blocks})
+            else:
+                out.append({"role": "assistant", "content": _calls_as_text(m)})
+        elif m.role == "tool":
+            if m.tool_call_id in paired:
+                block = {"type": "tool_result", "tool_use_id": m.tool_call_id, "content": m.content}
+                if out and out[-1]["role"] == "user" and isinstance(out[-1]["content"], list):
+                    out[-1]["content"].append(block)
+                else:
+                    out.append({"role": "user", "content": [block]})
+            else:
+                out.append({"role": "user", "content": _tool_result_text(m)})
+        elif m.role in ("user", "assistant"):
+            out.append({"role": m.role, "content": m.content})
+    return ("\n\n".join(system_parts) if system_parts else None), out
+
+
+def tool_history_google(messages: List["LLMMessage"]):
+    """→ (system_instruction 또는 None, contents). 모델 턴 원형(raw)이 남아 있으면 그대로 돌려보낸다."""
+    from google.genai import types
+    paired, contents, system = _paired_tool_ids(messages), [], None
+    for m in messages:
+        if m.role == "system":
+            system = m.content
+        elif m.role == "assistant" and m.tool_calls:
+            calls = [_tc_fields(tc) for tc in m.tool_calls]
+            if not all(i in paired for _, _, i in calls):
+                contents.append(types.Content(role="model", parts=[types.Part.from_text(text=_calls_as_text(m))]))
+            elif isinstance(m.raw, types.Content):
+                contents.append(m.raw)
+            else:
+                parts = ([types.Part.from_text(text=m.content)] if m.content else []) + [
+                    types.Part(function_call=types.FunctionCall(name=n, args=a)) for n, a, _ in calls]
+                contents.append(types.Content(role="model", parts=parts))
+        elif m.role == "tool":
+            if m.tool_call_id in paired:
+                part = types.Part.from_function_response(name=m.name or "tool", response={"result": m.content})
+                last = contents[-1] if contents else None
+                if last is not None and last.role == "user" and last.parts and last.parts[-1].function_response:
+                    last.parts.append(part)
+                else:
+                    contents.append(types.Content(role="user", parts=[part]))
+            else:
+                contents.append(types.Content(role="user", parts=[types.Part.from_text(text=_tool_result_text(m))]))
+        elif m.role in ("user", "assistant"):
+            contents.append(types.Content(role="user" if m.role == "user" else "model",
+                                          parts=[types.Part.from_text(text=m.content or "")]))
+    return system, contents
+
+
+#: 제공사가 거절한 요청 인자 — (provider, base_url, model) 별로 배운 것. 모델 이름 목록을 두지 않는다:
+#: 새 모델은 계속 나오고, 목록은 그때마다 샌다. 제공사의 400 이 직접 말해 주는 것만 따른다.
+_PARAM_QUIRKS: Dict[tuple, Dict[str, Any]] = {}
 
 
 def llm_call_timeout(llm: Any, default: float = 15) -> float:
@@ -538,13 +686,13 @@ class LLMClient:
         if system_prompt:
             api_messages.append({"role": "system", "content": system_prompt})
         api_messages.append({"role": "user", "content": message})
-        stream = await self._client.chat.completions.create(
+        stream = await self._adapting(lambda: self._client.chat.completions.create(
             model=self.model,
             messages=api_messages,
-            temperature=self.temperature,
             stream=True,
+            **self._sampling(tokens=False),
             **self._request_extra(),
-        )
+        ))
         _lead = bool(self._compat_def.get("strip_content"))   # 앞 공백만 버린다 — 중간 줄바꿈은 내용
         async for chunk in stream:
             try:
@@ -565,19 +713,26 @@ class LLMClient:
         _call_anthropic 과 동일하게 system 은 messages 배열이 아니라 top-level
         파라미터로 보낸다.
         """
-        _kwargs = {
-            "model": self.model,
-            "messages": [{"role": "user", "content": message}],
-            "max_tokens": self.max_tokens or 1024,
-            "temperature": self.temperature,
-        }
-        if system_prompt:
-            _kwargs["system"] = system_prompt
-
-        async with self._client.messages.stream(**_kwargs) as stream:
-            async for text in stream.text_stream:
-                if text:
-                    yield text
+        for _attempt in range(3):
+            _kwargs = {
+                "model": self.model,
+                "messages": [{"role": "user", "content": message}],
+                **self._sampling(default_tokens=1024),
+            }
+            if system_prompt:
+                _kwargs["system"] = system_prompt
+            _sent = False
+            try:
+                async with self._client.messages.stream(**_kwargs) as stream:
+                    async for text in stream.text_stream:
+                        if text:
+                            _sent = True
+                            yield text
+                return
+            except Exception as e:
+                # 이미 내보낸 글이 있으면 다시 시작하지 않는다 — 같은 글이 두 번 나간다
+                if _sent or not self._learn_quirk(e):
+                    raise
 
     async def _stream_google(self, message: str, system_prompt: str = None):
         """Google Gemini streaming."""
@@ -779,11 +934,64 @@ class LLMClient:
             return {"extra_body": {"options": {"num_ctx": self.num_ctx}}}
         return {}
 
-    def _request_extra(self, kwargs: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def _quirk_key(self) -> tuple:
+        return (self.provider, self.base_url or "", self.model)
+
+    def _sampling(self, kwargs: Optional[Dict[str, Any]] = None, *, tokens: bool = True,
+                  default_tokens: Optional[int] = None) -> Dict[str, Any]:
+        """요청에 실을 temperature·출력 한도. openai-호환·anthropic 의 모든 호출이 이 하나를 쓴다(AST 검사).
+        이 모델이 거절했던 인자는 뺀다/이름을 바꾼다 — `_learn_quirk` 가 배운 대로."""
+        quirks = _PARAM_QUIRKS.get(self._quirk_key(), {})
+        out: Dict[str, Any] = {}
+        if not quirks.get("no_temperature"):
+            out["temperature"] = self.temperature
+        if tokens:
+            out[quirks.get("token_param", "max_tokens")] = \
+                (kwargs or {}).get("max_tokens", self.max_tokens) or default_tokens
+        return out
+
+    def _learn_quirk(self, err: BaseException) -> bool:
+        """제공사의 400 이 인자 하나를 지목하면 기억한다. 새로 배운 것이 있을 때만 True(= 다시 보내 볼 만하다).
+        2026-11-17 실측: gpt-6.1-sol 은 max_tokens 를, claude-haiku-5-5 는 temperature 를 거절했다."""
+        status = getattr(err, "status_code", None)
+        msg = str(err).lower()
+        if status != 400 and not (status is None and "error code: 400" in msg):
+            return False
+        learned = dict(_PARAM_QUIRKS.get(self._quirk_key(), {}))
+        before = dict(learned)
+        if "max_tokens" in msg and "max_completion_tokens" in msg:
+            learned["token_param"] = "max_completion_tokens"
+        if "temperature" in msg and any(w in msg for w in ("deprecated", "unsupported", "not supported",
+                                                           "does not support")):
+            learned["no_temperature"] = True
+        # "Function tools with reasoning_effort are not supported … set reasoning_effort to 'none'" (gpt-6.1-sol)
+        import re
+        named = re.search(r"set reasoning_effort to '(\w+)'", msg)
+        if named and "function tools" in msg:
+            learned["tool_reasoning_effort"] = named.group(1)
+        if learned == before:
+            return False
+        _PARAM_QUIRKS[self._quirk_key()] = learned
+        logger.warning(f"{self.provider}/{self.model}: 요청 인자 조정 {learned} — 제공사 거절: {str(err)[:160]}")
+        return True
+
+    async def _adapting(self, call):
+        """`call()` 을 부르고, 제공사가 인자를 거절하면 배운 뒤 다시 부른다. 배울 것이 없는 오류는 그대로 올린다."""
+        for _ in range(3):
+            try:
+                return await call()
+            except Exception as e:
+                if not self._learn_quirk(e):
+                    raise
+        return await call()
+
+    def _request_extra(self, kwargs: Optional[Dict[str, Any]] = None, for_tools: bool = False) -> Dict[str, Any]:
         """chat.completions.create 에 실을 추가값 전부 — num_ctx(온-프렘) + reasoning_effort.
         모든 create 호출이 이 도우미 하나를 쓴다(AST 검사로 고정). 값이 없으면 아무것도 싣지 않는다."""
         extra = self._onprem_extra()
         effort = (kwargs or {}).get("reasoning_effort") or self.reasoning_effort
+        if for_tools:   # 도구와 추론을 함께 못 받는 모델 — 제공사가 일러 준 값으로 (도구 호출에만)
+            effort = _PARAM_QUIRKS.get(self._quirk_key(), {}).get("tool_reasoning_effort") or effort
         if effort:
             body = dict(extra.get("extra_body") or {})
             body["reasoning_effort"] = effort
@@ -895,6 +1103,25 @@ class LLMClient:
                         })
             except Exception:
                 pass  # 계측이 LLM 응답을 절대 훼손하지 않도록
+
+        # Tracing: 도구 경로의 LLM 호출도 span 으로 — 없으면 도구 루프의 trace 에 도구만 보이고 그 사이의
+        # 모델 호출이 안 보인다. 프롬프트 폴백은 invoke_messages 가 이미 남겼다.
+        if not getattr(response, "_counted_by_messages", False):
+            try:
+                from logosai.utils.trace_span import TraceSpan
+                _tok = self._extract_token_usage(response)
+                _first_user = next((
+                    (m.get("content") if isinstance(m, dict) else getattr(m, "content", "")) or ""
+                    for m in messages
+                    if (m.get("role") if isinstance(m, dict) else getattr(m, "role", "")) == "user"), "")
+                TraceSpan.record(
+                    name=f"llm.{self.model}", started_at=_start_time, input_text=_first_user,
+                    output=(response.content or "")[:200], stage="llm",
+                    metadata={"model": self.model, "provider": self.provider, "path": "tools",
+                              "input_tokens": _tok.get("input", 0), "output_tokens": _tok.get("output", 0),
+                              "tool_calls": len(response.tool_calls or [])})
+            except Exception:
+                pass
         return response
 
     async def _dispatch_with_tools(
@@ -928,10 +1155,17 @@ class LLMClient:
         if self.provider == "openai" or self._compat:
             # OpenAI-호환 native function calling (2026-07-07 — 기존엔 프롬프트 폴백).
             # 일부 호환 서버는 tools 미지원 → 실패 시 기존 폴백으로 강등.
+            if _PARAM_QUIRKS.get(self._quirk_key(), {}).get("no_native_tools"):
+                return await self._call_with_tools_fallback(formatted, tools, **kwargs)
             try:
                 return await self._call_openai_with_tools(formatted, tools, **kwargs)
             except Exception as e:
                 logger.warning(f"native tool calling 실패, 프롬프트 폴백: {e}")
+                # 인자를 고쳐 봐도 제공사가 "이 API 에서는 도구+추론이 안 된다"고 하면 다음에도 같다 —
+                # 도구 호출마다 거절당할 요청을 먼저 보내지 않게 기억한다(gpt-6.1-sol, 2026-11-17).
+                _m = str(e).lower()
+                if getattr(e, "status_code", None) == 400 and ("function tools" in _m or "reasoning_effort" in _m):
+                    _PARAM_QUIRKS.setdefault(self._quirk_key(), {})["no_native_tools"] = True
                 return await self._call_with_tools_fallback(formatted, tools, **kwargs)
         if self.provider == "anthropic":
             # Anthropic native tool use (2026-07-19 — 기존엔 프롬프트 폴백).
@@ -967,15 +1201,14 @@ class LLMClient:
             }
             for t in tools
         ]
-        api_messages = [{"role": m.role, "content": m.content} for m in messages]
-        response = await self._client.chat.completions.create(
+        api_messages = tool_history_openai(messages)
+        response = await self._adapting(lambda: self._client.chat.completions.create(
             model=self.model,
             messages=api_messages,
-            temperature=self.temperature,
-            max_tokens=kwargs.get("max_tokens", self.max_tokens),
             tools=oai_tools,
-            **self._request_extra(kwargs),
-        )
+            **self._sampling(kwargs),
+            **self._request_extra(kwargs, for_tools=True),
+        ))
         msg = response.choices[0].message
         tool_calls = []
         for tc in (getattr(msg, "tool_calls", None) or []):
@@ -1017,23 +1250,17 @@ class LLMClient:
             for t in tools
         ]
 
-        system_parts = [m.content for m in messages if m.role == "system"]
-        api_messages = [
-            {"role": m.role, "content": m.content}
-            for m in messages
-            if m.role in ("user", "assistant")
-        ]
+        _system, api_messages = tool_history_anthropic(messages)
         _kwargs = {
             "model": self.model,
             "messages": api_messages,
-            "max_tokens": kwargs.get("max_tokens", self.max_tokens) or 1024,
-            "temperature": self.temperature,
             "tools": anthropic_tools,
         }
-        if system_parts:
-            _kwargs["system"] = "\n\n".join(system_parts)
+        if _system:
+            _kwargs["system"] = _system
 
-        response = await self._client.messages.create(**_kwargs)
+        response = await self._adapting(lambda: self._client.messages.create(
+            **_kwargs, **self._sampling(kwargs, default_tokens=1024)))
 
         text_parts, tool_calls = [], []
         for block in (getattr(response, "content", None) or []):
@@ -1072,27 +1299,7 @@ class LLMClient:
         import asyncio
         from google.genai import types
 
-        system_instruction = None
-        contents = []
-        for msg in messages:
-            if msg.role == "system":
-                system_instruction = msg.content
-            elif msg.role == "user":
-                contents.append(types.Content(
-                    role="user",
-                    parts=[types.Part.from_text(text=msg.content)],
-                ))
-            elif msg.role == "assistant":
-                contents.append(types.Content(
-                    role="model",
-                    parts=[types.Part.from_text(text=msg.content)],
-                ))
-            elif msg.role == "tool":
-                # Tool result injection
-                contents.append(types.Content(
-                    role="user",
-                    parts=[types.Part.from_text(text=f"[Tool Result] {msg.content}")],
-                ))
+        system_instruction, contents = tool_history_google(messages)
 
         # Convert tool definitions to Gemini function declarations
         function_declarations = []
@@ -1161,6 +1368,8 @@ class LLMClient:
             model=self.model,
             tool_calls=tool_calls if tool_calls else None,
             raw_response=response,
+            assistant_turn=(response.candidates[0].content
+                            if tool_calls and getattr(response, 'candidates', None) else None),
         )
 
     async def _call_with_tools_fallback(
@@ -1184,6 +1393,8 @@ class LLMClient:
             f'{{"tool_call": {{"name": "tool_name", "args": {{"param": "value"}}}}}}\n'
             f"If no tool is needed, respond normally."
         )
+
+        messages = tool_history_text(messages)   # 폴백은 일반 채팅 호출 — 도구 구조를 글로 편다
 
         # Inject into system message
         for msg in messages:
@@ -1210,19 +1421,19 @@ class LLMClient:
         except Exception:
             pass
 
-        # Parse tool_call from JSON response
-        import re
-        tc_match = re.search(r'\{"tool_call":\s*\{.*?\}\}', response.content, re.DOTALL)
-        if tc_match:
+        # Parse tool_call from JSON response. 정규식으로 끝을 찾으면 args 가 객체일 때 첫 "}}" 에서 끊겨
+        # 호출이 글로 돌아갔다(2026-11-17) — JSON 해석기에게 끝을 맡긴다.
+        text = response.content or ""
+        at = text.find('{"tool_call"')
+        while at != -1:
             try:
-                tc_data = json.loads(tc_match.group())["tool_call"]
-                response.tool_calls = [ToolCall(
-                    name=tc_data["name"],
-                    args=tc_data.get("args", {}),
-                )]
+                data, _ = json.JSONDecoder().raw_decode(text[at:])
+                tc_data = data["tool_call"]
+                response.tool_calls = [ToolCall(name=tc_data["name"], args=tc_data.get("args") or {})]
                 response.content = ""  # Tool call, no text
+                break
             except Exception:
-                pass
+                at = text.find('{"tool_call"', at + 1)
 
         return response
 
@@ -1260,13 +1471,12 @@ class LLMClient:
                     })
                 
                 # API 호출
-                response = await direct_client.chat.completions.create(
+                response = await self._adapting(lambda: direct_client.chat.completions.create(
                     model=self.model,
                     messages=api_messages,
-                    temperature=self.temperature,
-                    max_tokens=kwargs.get("max_tokens", self.max_tokens),
+                    **self._sampling(kwargs),
                     **self._request_extra(kwargs),
-                )
+                ))
                 
                 return LLMResponse(
                     content=self._clean_content(response.choices[0].message.content),
@@ -1461,13 +1671,12 @@ class LLMClient:
         _kwargs = {
             "model": self.model,
             "messages": api_messages,
-            "max_tokens": kwargs.get("max_tokens", self.max_tokens) or 1024,
-            "temperature": self.temperature,
         }
         if system_parts:
             _kwargs["system"] = "\n\n".join(system_parts)
 
-        response = await self._client.messages.create(**_kwargs)
+        response = await self._adapting(lambda: self._client.messages.create(
+            **_kwargs, **self._sampling(kwargs, default_tokens=1024)))
         content = "".join(
             getattr(block, "text", "") for block in (response.content or [])
         )

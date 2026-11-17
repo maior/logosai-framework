@@ -8,6 +8,7 @@
   _call_llm               LLM 호출                 (기본: 주입한 llm_invoke, 없으면 LLMClient)
   _recommend              선택기 힌트              (기본: 없음)
   _apply_exclusion_gate   에이전트 배제 규칙 집행   (기본: 없음)
+  _apply_fit_gate         단일 에이전트 적합 판정   (기본: 없음)
   _explicit_gap           코드 수준 gap 안전망      (기본: 없음)
 Logos 운영 플래너가 그 예다: ontology.orchestrator.query_planner.QueryPlanner.
 
@@ -119,6 +120,101 @@ async def critique_plan(
     if verdict.get("broken_chain"):
         logger.info(f"[PlanCritique] 입력 사슬 단절 판정: {verdict.get('reason', '')[:80]}")
     return plan_data, verdict
+
+
+FIT_PROMPT = (
+    "에이전트 설명: {description}\n\n"
+    "요청: {query}\n\n"
+    "이 에이전트가 이 요청을 맡아도 됩니까?\n"
+    "- 설명이 넓은 범용 기능(검색·질의응답·분석·요약 등)이고 요청이 그 범위 안이면 '가능'.\n"
+    "- 설명이 특정 입력·출력·방향을 정해 두었는데 요청이 그와 다르면 '불가' "
+    "(예: A→B 변환기에 B→A 변환 요청).\n"
+    "반드시 '가능' 또는 '불가' 한 단어로만 답하세요."
+)
+
+
+def _planned_agents(plan_data: Dict[str, Any]) -> List[str]:
+    return [str(a.get("agent_id") or "") for st in (plan_data.get("stages") or [])
+            for a in (st.get("agents") or [])]
+
+
+def _gap_declared(plan_data: Dict[str, Any]) -> bool:
+    gap = plan_data.get("capability_gap")
+    return isinstance(gap, dict) and bool(gap.get("detected"))
+
+
+async def check_single_agent_fit(
+    query: str,
+    plan_data: Dict[str, Any],
+    agent_descriptions: Dict[str, str],
+    llm_invoke,
+    exempt: frozenset = frozenset(),
+) -> Optional[str]:
+    """The agent of a one-agent plan if it is judged unable to do the request, else None.
+
+    One-agent plans are the ones neither the exclusion gate (marker only) nor the plan critique
+    (two or more agents) looks at. The question is narrow on purpose: the planner, asked to plan,
+    picks the nearest agent; asked only "can this agent do this", the same model is steady
+    (measured 2026-11-17 on flash-lite: 72/72 fitting pairs kept, 42/48 near-miss pairs refused).
+
+    Not judged: plans with no agent or several, a declared gap, an exempt agent (general agents
+    that take whatever nothing else fits), an agent without a description. A verdict that is not
+    plainly '불가' — including a failed call — counts as no objection.
+    """
+    agents = _planned_agents(plan_data)
+    if len(agents) != 1 or _gap_declared(plan_data) or agents[0] in exempt:
+        return None
+    description = (agent_descriptions.get(agents[0]) or "").strip()
+    if not description:
+        return None
+    try:
+        answer = str(await llm_invoke(FIT_PROMPT.format(description=description[:600], query=query[:800]))).strip()
+    except Exception as e:  # the gate never blocks a plan it could not judge
+        logger.warning(f"[FitGate] 판정 실패 ({agents[0]}): {e}")
+        return None
+    return agents[0] if answer.startswith("불가") else None
+
+
+async def enforce_fit_gate(
+    query: str,
+    plan_data: Dict[str, Any],
+    agent_descriptions: Dict[str, str],
+    llm_invoke,
+    replan: Callable[[str], Awaitable[Dict[str, Any]]],
+    exempt: frozenset = frozenset(),
+) -> tuple:
+    """Apply the fit judgement to a one-agent plan. Returns ``(plan_data, verdict)``.
+
+    Fit, or not judged → the plan itself and ``{}``. Unfit → ``replan(agent_id)`` is asked once for
+    a plan without that agent; it is taken if it has stages, does not use the agent, and (when it is
+    again a one-agent plan) passes the same judgement. Otherwise the plan becomes a declared gap —
+    a wrong agent's answer looks like success, a gap is at least true.
+    ``verdict`` is ``{"unfit": agent_id, "outcome": "replanned" | "gap"}``.
+    """
+    unfit = await check_single_agent_fit(query, plan_data, agent_descriptions, llm_invoke, exempt)
+    if not unfit:
+        return plan_data, {}
+    try:
+        second = await replan(unfit)
+    except Exception as e:
+        logger.warning(f"[FitGate] 재계획 실패 ({unfit}): {e}")
+        second = None
+    if isinstance(second, dict):
+        if _gap_declared(second):
+            return second, {"unfit": unfit, "outcome": "gap"}
+        agents = _planned_agents(second)
+        if agents and unfit not in agents and not await check_single_agent_fit(
+                query, second, agent_descriptions, llm_invoke, exempt):
+            logger.info(f"[FitGate] {unfit} 부적합 → 재계획 채택: {agents}")
+            return second, {"unfit": unfit, "outcome": "replanned"}
+    logger.info(f"[FitGate] {unfit} 부적합, 대체 없음 → gap 선언 (query: {query[:40]})")
+    return {**plan_data, "stages": [], "capability_gap": {
+        "detected": True,
+        "missing_capabilities": ["no_fitting_agent"],
+        "required_resources": [],
+        "suggested_agent_description": query,
+        "reason": f"선택된 에이전트 {unfit} 는 설명상 이 요청을 수행할 수 없고 대체 에이전트가 없음",
+    }}, {"unfit": unfit, "outcome": "gap"}
 
 
 def backfill_gap_for_empty_plan(query: str, plan_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -326,6 +422,9 @@ class QueryPlanner:
             # 에이전트 배제 규칙 집행 (조직별 — 기본 없음)
             plan_data = await self._apply_exclusion_gate(query, prompt, plan_data)
 
+            # 단일 에이전트 계획의 적합 판정 (조직별 — 기본 없음)
+            plan_data = await self._apply_fit_gate(query, prompt, plan_data)
+
             # Plan Critique 관문 (Phase 5): 멀티스테이지 계획의 불필요 단계 제거 +
             # 입력 사슬 단절 시 1회 재계획. fail-open — 관문 실패는 계획을 막지 않는다.
             try:
@@ -392,6 +491,13 @@ class QueryPlanner:
         self, query: str, prompt: str, plan_data: Dict[str, Any]
     ) -> Dict[str, Any]:
         """에이전트 배제 규칙 집행. 기본: 없음 (규칙은 조직의 관례다)."""
+        return plan_data
+
+    async def _apply_fit_gate(
+        self, query: str, prompt: str, plan_data: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """단일 에이전트 계획의 적합 판정 (`enforce_fit_gate`). 기본: 없음 —
+        어떤 에이전트가 범용이라 판정에서 빠지는지는 조직의 레지스트리가 정한다."""
         return plan_data
 
     def _explicit_gap(self, query: str) -> Optional[Dict[str, Any]]:

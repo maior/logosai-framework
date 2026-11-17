@@ -251,3 +251,175 @@ def test_transcript_without_a_final_result_is_a_failed_run():
 def test_an_error_in_the_final_result_is_a_failed_run():
     out = parse_orchestrator_stream(_sse(("final_result", {"code": 0, "data": {"result": {"error": "invalid UUID"}}})))
     assert "invalid UUID" in judge(out)
+
+
+# ── observability: a run is visible in Pulse ──────────────────────────────────
+# The resident had no trace of its own: only what the orchestrator recorded on its side. A run now
+# leaves a span (the root of that run's trace), an execution row keyed by that span, and — on the
+# transition only — an event when a goal is paused. Sending goes through pulse_client, so the
+# opt-in / test block there applies; here the transport is replaced to read what would be sent.
+
+@pytest.fixture
+def pulse(monkeypatch):
+    from logosai.utils import pulse_client
+    sent = []
+
+    async def fake_post(endpoint, data):
+        sent.append((endpoint.rsplit("/", 1)[-1], data))
+    monkeypatch.setattr(pulse_client, "_post", fake_post)
+    return sent
+
+
+def _of(sent, kind):
+    return [d for k, d in sent if k == kind]
+
+
+def test_a_run_sends_a_span_and_an_execution_that_share_an_id(tmp_path, pulse):
+    r, store, _ = _resident(tmp_path, _ok())
+    g = store.add_goal("환율 요약", every_seconds=3600, by="owner")
+    _tick(r)
+    span, = _of(pulse, "span")
+    execution, = _of(pulse, "execution")
+    assert span["name"] == "resident.run" and span["agent_id"] == "resident:desk" and span["status"] == "success"
+    assert span["parent_id"] == "" and span["metadata"]["goal_id"] == g.id and span["metadata"]["stage"] == "ingress"
+    assert execution["execution_id"] == span["span_id"]                 # the tree endpoint resolves either
+    assert execution["metadata"]["trace_id"] == span["trace_id"]
+    assert execution["agent_id"] == "resident:desk" and execution["success"] is True
+    assert execution["query"] == "환율 요약" and execution["error_message"] == ""
+    assert _of(pulse, "event") == []                                     # nothing happened worth an event
+
+
+def test_a_failed_run_is_sent_as_failed_with_its_reason(tmp_path, pulse):
+    async def run(text):
+        return {"answer": "부산 날씨만", "evaluation": {"passed": False, "reason": "비교가 없다"}}
+    r, store, _ = _resident(tmp_path, run)
+    store.add_goal("날씨 비교", every_seconds=3600, by="owner")
+    _tick(r)
+    assert _of(pulse, "span")[0]["status"] == "error" and "비교가 없다" in _of(pulse, "span")[0]["output_text"]
+    execution, = _of(pulse, "execution")
+    assert execution["success"] is False and "비교가 없다" in execution["error_message"]
+
+
+def test_the_executor_runs_inside_the_runs_trace(tmp_path, pulse):
+    from logosai.utils.trace_span import get_current_span_id, get_current_trace_id
+    seen = {}
+
+    async def run(text):
+        seen["trace"], seen["span"] = get_current_trace_id(), get_current_span_id()
+        return {"answer": "ok"}
+    r, store, _ = _resident(tmp_path, run)
+    store.add_goal("환율 요약", every_seconds=3600, by="owner")
+    _tick(r)
+    span, = _of(pulse, "span")
+    assert seen == {"trace": span["trace_id"], "span": span["span_id"]}
+    assert get_current_trace_id() is None                                # and the run does not leak its trace
+
+
+def test_each_run_is_its_own_trace(tmp_path, pulse):
+    r, store, _ = _resident(tmp_path, _ok())
+    store.add_goal("a", every_seconds=3600, by="owner")
+    store.add_goal("b", every_seconds=3600, by="owner")
+    _tick(r)
+    spans = _of(pulse, "span")
+    assert len(spans) == 2 and spans[0]["trace_id"] != spans[1]["trace_id"]
+
+
+def test_pausing_a_goal_sends_one_event_at_the_transition(tmp_path, pulse):
+    async def run(text):
+        raise RuntimeError("down")
+    r, store, clock = _resident(tmp_path, run, pause_after_failures=2)
+    g = store.add_goal("환율 요약", every_seconds=60, by="owner")
+    for _ in range(3):
+        _tick(r)
+        clock.t += 61
+    events = _of(pulse, "event")
+    assert [e["event_type"] for e in events] == ["resident.goal_paused"]       # once, not per failed run
+    assert events[0]["severity"] == "warning" and events[0]["agent_id"] == "resident:desk"
+    assert events[0]["payload"]["goal_id"] == g.id and "down" in events[0]["payload"]["reason"]
+    assert len(_of(pulse, "span")) == 2                                         # the paused goal stopped running
+
+
+def test_a_broken_transport_does_not_fail_or_hide_the_run(tmp_path, monkeypatch):
+    from logosai.utils import pulse_client
+
+    async def boom(endpoint, data):
+        raise RuntimeError("pulse down")
+    monkeypatch.setattr(pulse_client, "_post", boom)
+    r, store, _ = _resident(tmp_path, _ok())
+    store.add_goal("환율 요약", every_seconds=3600, by="owner")
+    entry = _tick(r)[0]
+    assert entry["ok"] is True and store.journal()[-1]["ok"] is True
+
+
+def test_a_cancelled_run_still_closes_its_span(tmp_path, pulse):
+    async def run(text):
+        raise asyncio.CancelledError()
+    r, store, _ = _resident(tmp_path, run)
+    store.add_goal("환율 요약", every_seconds=3600, by="owner")
+    with pytest.raises(asyncio.CancelledError):
+        _tick(r)
+    from logosai.utils.trace_span import get_current_trace_id
+    assert get_current_trace_id() is None
+
+
+def test_the_orchestrator_request_carries_the_runs_trace():
+    from logosai.resident import orchestrator_request
+    from logosai.utils.trace_span import TraceSpan
+    assert orchestrator_request("환율", email="") == {"query": "환율"}          # outside a run: nothing extra
+    span = TraceSpan.start("probe.resident.request")
+    try:
+        body = orchestrator_request("환율", email="a@example.com")
+    finally:
+        span.end()
+    assert body["email"] == "a@example.com"
+    assert body["context"] == {"trace": {"trace_id": span.trace_id, "parent_id": span.id}}
+
+
+# ── heartbeat: a supervisor can tell a running resident from a stuck one ──────
+
+def test_run_forever_writes_its_pid_to_the_heartbeat_file_every_cycle(tmp_path):
+    import os
+    r, store, _ = _resident(tmp_path, _ok())
+    beat = tmp_path / "logs" / "resident.heartbeat"
+
+    async def main():
+        stop = asyncio.Event()
+        task = asyncio.create_task(r.run_forever(poll_seconds=0.01, stop=stop, heartbeat=beat))
+        await asyncio.sleep(0.05)
+        first = beat.stat().st_mtime_ns
+        await asyncio.sleep(0.05)
+        stop.set()
+        await asyncio.wait_for(task, timeout=1)
+        return first
+    first = asyncio.run(main())
+    assert beat.read_text().splitlines()[0] == str(os.getpid())       # the supervisor checks this pid is alive
+    assert beat.stat().st_mtime_ns > first                            # and that the file keeps being refreshed
+
+
+def test_no_heartbeat_file_unless_asked(tmp_path):
+    r, store, _ = _resident(tmp_path, _ok())
+
+    async def main():
+        stop = asyncio.Event()
+        task = asyncio.create_task(r.run_forever(poll_seconds=0.01, stop=stop))
+        await asyncio.sleep(0.03)
+        stop.set()
+        await asyncio.wait_for(task, timeout=1)
+    asyncio.run(main())
+    assert [p.name for p in tmp_path.iterdir() if "heartbeat" in p.name] == []
+
+
+def test_an_unwritable_heartbeat_does_not_stop_the_resident(tmp_path):
+    r, store, _ = _resident(tmp_path, _ok())
+    store.add_goal("환율 요약", every_seconds=3600, by="owner")
+    (tmp_path / "blocker").write_text("x")
+    blocked = tmp_path / "blocker" / "x.heartbeat"                   # its parent is a file
+
+    async def main():
+        stop = asyncio.Event()
+        task = asyncio.create_task(r.run_forever(poll_seconds=0.01, stop=stop, heartbeat=blocked))
+        await asyncio.sleep(0.05)
+        stop.set()
+        await asyncio.wait_for(task, timeout=1)
+    asyncio.run(main())
+    assert store.goals()[0].runs == 1

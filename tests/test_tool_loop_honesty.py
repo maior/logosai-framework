@@ -141,3 +141,149 @@ def test_an_empty_first_reply_does_not_hide_the_second(monkeypatch):
     llm = _LLM([_Reply(""), _Reply("서울입니다.")])
     r, _ = _run(_agent(llm, monkeypatch))
     assert r.content["answer"] == "서울입니다."
+
+
+# ── past calls are replayed as calls, not as prose ────────────────────────────
+
+def test_a_tool_call_is_replayed_to_the_model_as_a_call_with_its_result(monkeypatch):
+    llm = _LLM([_Reply(calls=[_Call("lookup_order", order_id="A-1")]), _Reply("720,000원입니다.")])
+    r, looked = _run(_agent(llm, monkeypatch))
+    second = llm.seen[1]
+    call = next(m for m in second if m["role"] == "assistant" and m.get("tool_calls"))
+    assert [(c["name"], c["args"]) for c in call["tool_calls"]] == [("lookup_order", {"order_id": "A-1"})]
+    result = next(m for m in second if m["role"] == "tool")
+    assert result["name"] == "lookup_order" and "720000" in result["content"]
+    assert result["tool_call_id"] == call["tool_calls"][0]["id"]
+    # the old transcript — a sentence the model learned to imitate — is gone
+    assert not any("[Tool call:" in (m.get("content") or "") for m in second)
+    assert r.content["answer"] == "720,000원입니다."
+
+
+def test_two_calls_of_one_tool_in_a_turn_get_distinct_ids(monkeypatch):
+    llm = _LLM([_Reply(calls=[_Call("lookup_order", order_id="A-1"), _Call("lookup_order", order_id="A-2")]),
+                _Reply("끝")])
+    _run(_agent(llm, monkeypatch))
+    ids = [m["tool_call_id"] for m in llm.seen[1] if m["role"] == "tool"]
+    assert len(ids) == 2 and len(set(ids)) == 2
+
+
+def test_a_call_to_an_unknown_tool_is_answered_as_a_tool_error(monkeypatch):
+    llm = _LLM([_Reply(calls=[_Call("no_such_tool")]), _Reply("그 도구는 없습니다.")])
+    r, looked = _run(_agent(llm, monkeypatch))
+    result = next(m for m in llm.seen[1] if m["role"] == "tool")
+    assert result["name"] == "no_such_tool" and "not available" in result["content"]
+    assert looked == [] and _kind(r) == "success"
+
+
+# ── the history is cut by the model's input window, and never the question ────
+# It used to be cut at the *output* cap (llm.max_tokens, 4000 → 3000 tokens of input) and oldest
+# first — so the first thing to go was the user's request.
+
+BIG = "x" * 6000                                             # ~1,500 tokens per tool result
+
+
+def _run_big(agent, n_results_before_answer=3):
+    async def lookup_order(order_id):
+        return f"order {order_id}: {BIG}"
+    return asyncio.run(agent.run_with_tools("주문 A-1 환불", tools=TOOLS, system_prompt="너는 환불 담당이다.",
+                                            tool_executors={"lookup_order": lookup_order}, max_iterations=6))
+
+
+def _script(n):
+    return [_Reply(calls=[_Call("lookup_order", order_id=f"A-{i}")]) for i in range(1, n + 1)] + [_Reply("끝")]
+
+
+def test_without_a_known_input_window_nothing_is_cut(monkeypatch):
+    llm = _LLM(_script(3))                                   # max_tokens=4000 is the output cap, not a window
+    r = _run_big(_agent(llm, monkeypatch))
+    last = llm.seen[-1]
+    assert any(m["role"] == "user" and m["content"] == "주문 A-1 환불" for m in last)
+    assert sum(1 for m in last if m["role"] == "tool") == 3 and r.content["answer"] == "끝"
+
+
+def test_with_a_known_window_old_tool_turns_go_first_and_the_question_stays(monkeypatch):
+    llm = _LLM(_script(3))
+    llm.num_ctx, llm.max_tokens = 5000, 1000                 # room for the question and about two results
+    _run_big(_agent(llm, monkeypatch))
+    last = llm.seen[-1]
+    assert last[0]["role"] == "system"
+    assert any(m["role"] == "user" and m["content"] == "주문 A-1 환불" for m in last)
+    kept = [m for m in last if m["role"] == "tool"]
+    assert 1 <= len(kept) < 3 and "A-3" in kept[-1]["content"]          # the newest result survives
+    calls = [c["id"] for m in last if m.get("tool_calls") for c in m["tool_calls"]]
+    assert [m["tool_call_id"] for m in kept] == calls                   # no call without its result, no result without its call
+
+
+def test_the_window_can_be_set_by_hand(monkeypatch):
+    monkeypatch.setenv("LOGOSAI_TOOL_LOOP_INPUT_TOKENS", "2500")
+    llm = _LLM(_script(3))
+    _run_big(_agent(llm, monkeypatch))
+    assert sum(1 for m in llm.seen[-1] if m["role"] == "tool") == 1
+
+
+# ── the loop's decisions are visible in Pulse ─────────────────────────────────
+
+@pytest.fixture
+def spans(monkeypatch):
+    from logosai.utils import pulse_client
+    sent = []
+
+    async def fake_post(endpoint, data):
+        if endpoint.endswith("/span"):
+            sent.append(data)
+    monkeypatch.setattr(pulse_client, "_post", fake_post)
+    return sent
+
+
+def _run_and_flush(agent, **kw):
+    from logosai.utils import pulse_client
+
+    async def go():
+        async def lookup_order(order_id):
+            return f"order {order_id}: 720000 KRW"
+        r = await agent.run_with_tools("주문 A-1 환불", tools=TOOLS, tool_executors={"lookup_order": lookup_order}, **kw)
+        await pulse_client.flush()
+        return r
+    return asyncio.run(go())
+
+
+def test_the_check_and_the_tool_call_each_leave_a_span(monkeypatch, spans):
+    llm = _LLM([_Reply("조회하겠습니다."), _Reply(calls=[_Call("lookup_order", order_id="A-1")]), _Reply("720,000원")])
+    _run_and_flush(_agent(llm, monkeypatch))
+    names = [s["name"] for s in spans]
+    assert names == ["tool_loop.check", "tool(lookup_order)"]
+    assert all(s["metadata"]["stage"] == "harness_tool" and s["status"] == "success" for s in spans)
+
+
+def test_ending_without_an_answer_leaves_a_failed_span_with_the_cause(monkeypatch, spans):
+    llm = _LLM([_Reply(calls=[_Call("lookup_order", order_id="A-1")])])
+    _run_and_flush(_agent(llm, monkeypatch), max_iterations=2)
+    last = spans[-1]
+    assert last["name"] == "tool_loop.no_answer" and last["status"] == "error"
+    assert last["metadata"]["cause"] == "iteration_limit" and "2 iterations" in last["output_text"]
+
+
+def test_a_failed_model_call_leaves_a_failed_span(monkeypatch, spans):
+    llm = _LLM([RuntimeError("503 unavailable")])
+    _run_and_flush(_agent(llm, monkeypatch))
+    assert [(s["name"], s["metadata"]["cause"]) for s in spans] == [("tool_loop.no_answer", "model_call_failed")]
+
+
+def test_a_normal_answer_leaves_no_failure_span(monkeypatch, spans):
+    llm = _LLM([_Reply(calls=[_Call("lookup_order", order_id="A-1")]), _Reply("720,000원")])
+    _run_and_flush(_agent(llm, monkeypatch))
+    assert [s["name"] for s in spans] == ["tool(lookup_order)"]
+
+
+def test_dropping_a_call_drops_its_result_with_it():
+    """A big call with a small result: removing the call alone already fits — and would leave the result orphaned."""
+    from logosai.utils.context_manager import ContextManager
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "질문"},
+            {"role": "assistant", "content": "", "tool_calls": [{"name": "write", "args": {"text": "y" * 8000}, "id": "c1"}]},
+            {"role": "tool", "name": "write", "tool_call_id": "c1", "content": "ok"},
+            {"role": "assistant", "content": "", "tool_calls": [{"name": "read", "args": {}, "id": "c2"}]},
+            {"role": "tool", "name": "read", "tool_call_id": "c2", "content": "내용"}]
+    out = ContextManager(max_tokens=500).fit_messages(msgs, max_tokens=500, reserve_for_response=0, keep_first_user=True)
+    assert [m["role"] for m in out] == ["system", "user", "assistant", "tool"]
+    assert out[1]["content"] == "질문" and out[3]["tool_call_id"] == "c2"
+    assert ContextManager(max_tokens=500).count_messages_tokens(msgs) > 500      # control: there was something to cut

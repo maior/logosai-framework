@@ -23,6 +23,53 @@ def llm_call_timeout(llm):
     return _t(llm)
 
 
+def input_budget(llm) -> Optional[int]:
+    """도구 루프가 모델에 보낼 수 있는 입력 토큰. 모르면 None — 자르지 않는다.
+
+    예전엔 `llm.max_tokens`(출력 한도, 보통 4000)를 창 크기로 써서 입력을 3000 토큰에서 잘랐다. 창을 아는
+    것은 온-프렘의 num_ctx 뿐이다(Ollama 는 넘치면 앞을 말없이 자른다 — 그 전에 우리가 고른다).
+    클라우드 모델의 창은 알 수 없고 수십만 토큰이라, 모르는 채로 자르지 않는다.
+    손으로 정하려면 LOGOSAI_TOOL_LOOP_INPUT_TOKENS."""
+    forced = str(os.environ.get("LOGOSAI_TOOL_LOOP_INPUT_TOKENS", "")).strip()
+    if forced.isdigit() and int(forced) > 0:
+        return int(forced)
+    num_ctx = getattr(llm, "num_ctx", None)
+    if not isinstance(num_ctx, int) or num_ctx <= 0:
+        return None
+    reserve = getattr(llm, "max_tokens", None)
+    reserve = reserve if isinstance(reserve, int) and reserve > 0 else 1000
+    return max(num_ctx - reserve, num_ctx // 2)
+
+
+def tool_turn(response, content: str = None) -> Dict[str, Any]:
+    """모델이 도구를 부른 턴을 이력에 넣을 메시지로. 호출은 구조(tool_calls)로 남긴다 — 글로 되먹이면
+    모델이 다음 호출을 글로 흉내 낸다. 같은 도구를 한 턴에 두 번 부르면 id 가 겹치므로 여기서 가른다."""
+    calls, seen = [], set()
+    for n, tc in enumerate(response.tool_calls):
+        cid = getattr(tc, "id", "") or tc.name
+        if cid in seen:
+            cid = f"{cid}#{n}"
+        seen.add(cid)
+        calls.append({"name": tc.name, "args": tc.args, "id": cid})
+    return {"role": "assistant", "content": (response.content or "") if content is None else content,
+            "tool_calls": calls, "raw": getattr(response, "assistant_turn", None)}
+
+
+def tool_answer(call: Dict[str, Any], content: str) -> Dict[str, Any]:
+    return {"role": "tool", "name": call["name"], "tool_call_id": call["id"], "content": content}
+
+
+def loop_span(agent, name: str, started_at: float, stage: str, success: bool, output: str, **meta) -> None:
+    """루프의 판정 지점을 span 으로 남긴다 — 되물음이 몇 번 일어났고 답 없이 끝난 것이 몇 번인지는
+    로그가 아니라 관측에서 세어야 한다. 기록 실패가 루프를 건드리지 않는다."""
+    try:
+        from ..utils.trace_span import TraceSpan
+        TraceSpan.record(name=name, started_at=started_at, agent_id=getattr(agent, "id", agent.__class__.__name__),
+                         output=(output or "")[:200], success=success, stage=stage, metadata=meta)
+    except Exception:
+        pass
+
+
 class ToolUseMixin:
     """도구 등록 및 Tool Use Loop 기능."""
 
@@ -182,9 +229,12 @@ class ToolUseMixin:
 
         # Context window management
         from ..utils.context_manager import ContextManager
-        ctx_mgr = ContextManager(max_tokens=getattr(llm, 'max_tokens', 4000) or 4000)
+        budget = input_budget(llm)
+        ctx_mgr = ContextManager(max_tokens=budget or 0)
 
         # Tool use loop
+        import time as _clock
+        _loop_t0 = _clock.time()
         response = None
         llm_error = None          # 모델 호출이 실패한 사유 — 실패를 성공으로 돌려주지 않는다
         tool_called = False
@@ -196,7 +246,9 @@ class ToolUseMixin:
         confirm_pending = bool(tools) and str(os.environ.get("LOGOSAI_TOOL_LOOP_CONFIRM", "true")).strip().lower() \
             not in ("0", "false", "no", "off")
         for iteration in range(max_iterations):
-            messages = ctx_mgr.fit_messages(messages)
+            if budget:
+                messages = ctx_mgr.fit_messages(messages, max_tokens=budget, reserve_for_response=0,
+                                                keep_first_user=True)
 
             try:
                 response = await asyncio.wait_for(
@@ -215,6 +267,8 @@ class ToolUseMixin:
                     confirm_pending = False
                     names = ", ".join(t["name"] for t in tools)
                     first_answer = response.content or ""
+                    loop_span(self, "tool_loop.check", _loop_t0, "harness_tool", True, first_answer,
+                              tools_offered=len(tools), iteration=iteration + 1)
                     messages.append({"role": "assistant", "content": first_answer})
                     messages.append({"role": "user", "content": (
                         f"[Check] Tools available: {names}. If answering needs one of them, call it now. "
@@ -230,11 +284,12 @@ class ToolUseMixin:
                 )
             tool_called = True
 
-            for tc in response.tool_calls:
+            turn = tool_turn(response)
+            messages.append(turn)
+            for tc, call in zip(response.tool_calls, turn["tool_calls"]):
                 executor = tool_executors.get(tc.name)
                 if not executor:
-                    messages.append({"role": "assistant", "content": f"[Tool call: {tc.name}({tc.args})]"})
-                    messages.append({"role": "user", "content": f"[Tool error: '{tc.name}' is not available]"})
+                    messages.append(tool_answer(call, f"[Tool error: '{tc.name}' is not available]"))
                     self.logger.warning(f"Tool '{tc.name}' not found in executors")
                     continue
 
@@ -280,13 +335,14 @@ class ToolUseMixin:
                 except Exception:
                     pass
 
-                messages.append({"role": "assistant", "content": f"[Tool call: {tc.name}({tc.args})]"})
-                messages.append({"role": "user", "content": f"[Tool result: {tc.name}] {tool_result_str}"})
+                messages.append(tool_answer(call, tool_result_str))
 
         # 여기까지 왔으면 최종 답이 없다 — 모델 호출이 실패했거나 반복 한도 안에 끝내지 못했다.
         # 예전엔 둘 다 SUCCESS 로 돌려줘서 호출자와 관측이 실패를 볼 수 없었다.
         reason = (f"model call failed: {llm_error}" if llm_error
                   else f"no final answer within {max_iterations} iterations")
+        loop_span(self, "tool_loop.no_answer", _loop_t0, "harness_tool", False, reason,
+                  cause="model_call_failed" if llm_error else "iteration_limit", tool_called=tool_called)
         return AgentResponse(
             type=AgentResponseType.ERROR,
             content={"answer": "", "error": reason, "iterations": max_iterations,

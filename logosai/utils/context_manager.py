@@ -66,6 +66,8 @@ class ContextManager:
         for msg in messages:
             content = msg.get("content", "")
             total += self.count_tokens(content)
+            if msg.get("tool_calls"):
+                total += self.count_tokens(str(msg["tool_calls"]))
             total += 4  # Per-message overhead (role, separators)
         return total
 
@@ -74,6 +76,7 @@ class ContextManager:
         messages: List[Dict[str, str]],
         max_tokens: int = None,
         reserve_for_response: int = 1000,
+        keep_first_user: bool = False,
     ) -> List[Dict[str, str]]:
         """Prune messages to fit within token limit.
 
@@ -113,6 +116,16 @@ class ContextManager:
                 msg["content"] = msg["content"][:limit * 3]  # ~3 chars per token
             return system_msgs + other_msgs[-1:]  # Keep last message
 
+        # keep_first_user: 첫 사용자 메시지는 과제 그 자체다 — 도구 루프에서 가장 오래된 것부터 지우면
+        # 질문이 제일 먼저 사라졌다(2026-11-17). 붙들어 두고 그 뒤부터 지운다.
+        first_user = []
+        if keep_first_user:
+            for i, m in enumerate(other_msgs):
+                if m.get("role") == "user":
+                    first_user = [other_msgs.pop(i)]
+                    available -= self.count_messages_tokens(first_user)
+                    break
+
         # Keep removing oldest messages until we fit
         while other_msgs and self.count_messages_tokens(other_msgs) > available:
             # Always keep the last message (most recent user input)
@@ -120,8 +133,12 @@ class ContextManager:
                 break
             removed = other_msgs.pop(0)
             logger.debug(f"Context pruned: {removed['role']} ({self.count_tokens(removed['content'])} tokens)")
+            # 도구 호출을 지우면 그 결과도 함께 — 결과만 남으면 짝 없는 메시지가 된다
+            if removed.get("tool_calls"):
+                while len(other_msgs) > 1 and other_msgs[0].get("role") == "tool":
+                    other_msgs.pop(0)
 
-        pruned = system_msgs + other_msgs
+        pruned = system_msgs + first_user + other_msgs
         pruned_tokens = self.count_messages_tokens(pruned)
 
         if pruned_tokens < current_tokens:

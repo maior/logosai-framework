@@ -69,7 +69,30 @@ The executor is any `async (goal_text) -> result`. Goals are added by a person
 `propose_goal(text, every_seconds, reason)`. A run is journaled as failed when the result is an
 error, its `evaluation.passed` is false, it has no answer, or the executor raised.
 `run_with_tools` now returns an ERROR response when the model call fails or the iteration limit
-is reached without a final answer; check `response.type`.
+is reached without a final answer; check `response.type`. `react()` does the same.
+Both loops keep past tool calls in the history as structured messages —
+`{"role": "assistant", "tool_calls": [{"name", "args", "id"}]}` followed by
+`{"role": "tool", "name", "tool_call_id", "content"}` — and `LLMClient.invoke_with_tools` renders
+them into each provider's own call/result format. A custom loop should build its history the same
+way (`logosai.mixins.tool_use.tool_turn` / `tool_answer`); replaying a call as prose teaches the
+model to write its next call as prose.
+The loop trims history only when the model's input window is known (`num_ctx`, or
+`LOGOSAI_TOOL_LOOP_INPUT_TOKENS`); the first user message is never trimmed.
+`LLMClient` adapts to a provider's 400 that names a request parameter (`max_tokens` →
+`max_completion_tokens`, a rejected `temperature`): it changes that one parameter, retries once and
+remembers per (provider, endpoint, model). No model-name list is kept.
+A resident run is recorded in LogosPulse (when sending is enabled) as a `resident.run` span, an
+execution row for `resident:<name>`, and a `resident.goal_paused` event when a goal is paused.
+
+Growth requests: when a goal is paused because every run of the streak produced an answer that
+failed evaluation, the resident records a request for a new agent (`store.growth()`, status
+`proposed`, with the failed runs as evidence). It builds nothing. A person approves it —
+`await grow(store, request_id, by=..., builder=orchestrator_builder(url, email=admin), executor=...)`
+or `logosai resident growth-approve <id>` — which builds the agent, runs the goal once more, journals
+the before/after, and resumes the goal only if that run passes. `logosai resident growth-reject <id>`
+closes it. Outages never produce a request.
+`orchestrator_executor` passes the run's trace in the request context so the orchestration appears
+under that span.
 
 ### Playbooks (procedure notes, human-approved)
 

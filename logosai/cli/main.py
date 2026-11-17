@@ -192,7 +192,8 @@ def _seconds(text: str) -> int:
 
 def cmd_resident(args):
     """A long-lived agent: standing goals, a schedule, a journal. Goals are yours to add and approve."""
-    from logosai.resident import Resident, ResidentRejected, ResidentStore, default_root, orchestrator_executor
+    from logosai.resident import (Resident, ResidentRejected, ResidentStore, default_root, grow,
+                                  orchestrator_builder, orchestrator_executor)
     store = ResidentStore(default_root(args.name))
     by = args.by or os.environ.get("USER", "")
     try:
@@ -224,6 +225,28 @@ def cmd_resident(args):
             else:
                 store.remove_goal(args.value)
             print(f"{args.action}: {args.value}")
+        elif args.action == "growth":
+            requests = store.growth()
+            if not requests:
+                print(f"No growth requests in {store.root}")
+            for r in requests:
+                print(f"{r.status:9} {r.id}  goal {r.goal_id}  — {r.goal}\n"
+                      f"          why: {r.reason}"
+                      + (f"\n          agent: {r.agent_id}  {r.outcome}" if r.agent_id or r.outcome else ""))
+        elif args.action in ("growth-approve", "growth-reject"):
+            if not args.value:
+                print("a growth request id is required", file=sys.stderr)
+                return 2
+            if args.action == "growth-reject":
+                store.reject_growth(args.value, by=by)
+                print(f"rejected: {args.value}")
+                return 0
+            print(f"building an agent for request {args.value} through {args.url} …", file=sys.stderr)
+            r = asyncio.run(grow(store, args.value, by=by, name=args.name,
+                                 builder=orchestrator_builder(args.url, email=args.email),
+                                 executor=orchestrator_executor(args.url, email=args.email)))
+            print(f"{r.status}: {r.agent_id or '-'}  {r.outcome}")
+            return 0 if r.status == "built" and r.retry_ok else 1
         elif args.action == "journal":
             for e in store.journal(last=args.last):
                 when = datetime.fromtimestamp(e.get("ts", 0)).strftime("%m-%d %H:%M")
@@ -241,7 +264,7 @@ def cmd_resident(args):
                 return 0 if all(e["ok"] for e in entries) else 1
             print(f"resident '{args.name}' → {args.url}  (goals in {store.root}; Ctrl-C to stop)", file=sys.stderr)
             try:
-                asyncio.run(resident.run_forever(poll_seconds=args.poll))
+                asyncio.run(resident.run_forever(poll_seconds=args.poll, heartbeat=args.heartbeat or None))
             except KeyboardInterrupt:
                 pass
         return 0
@@ -309,19 +332,24 @@ def main():
                     "  logosai resident goals\n"
                     "  logosai resident run --once        # run what is due now\n"
                     "  logosai resident run               # keep running\n"
-                    "  logosai resident journal",
+                    "  logosai resident journal\n"
+                    "  logosai resident growth            # agents it asked for after repeated wrong answers\n"
+                    "  logosai resident growth-approve <id> --email you@example.com   # build, then re-run the goal",
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    p_res.add_argument("action", choices=["add", "goals", "approve", "pause", "resume", "remove", "journal", "run"])
-    p_res.add_argument("value", nargs="?", help="goal text (add) or goal id")
+    p_res.add_argument("action", choices=["add", "goals", "approve", "pause", "resume", "remove", "journal", "run",
+                                          "growth", "growth-approve", "growth-reject"])
+    p_res.add_argument("value", nargs="?", help="goal text (add), goal id, or growth request id")
     p_res.add_argument("--every", help="interval: 30m, 2h, 1d or seconds (minimum 60s)")
     p_res.add_argument("--name", default="default", help="resident name (state directory)")
     p_res.add_argument("--by", help="your name (default: $USER)")
     p_res.add_argument("--url", default=os.environ.get("LOGOSAI_ORCHESTRATOR_URL", "http://localhost:8090"),
                        help="orchestrator URL (default: $LOGOSAI_ORCHESTRATOR_URL or http://localhost:8090)")
     p_res.add_argument("--email", default=os.environ.get("LOGOSAI_RESIDENT_EMAIL", ""),
-                       help="user the runs belong to (default: $LOGOSAI_RESIDENT_EMAIL)")
+                       help="user the runs belong to; for growth-approve, the admin who approves "
+                            "(default: $LOGOSAI_RESIDENT_EMAIL)")
     p_res.add_argument("--once", action="store_true", help="run what is due and exit")
     p_res.add_argument("--poll", type=float, default=30.0, help="seconds between checks")
+    p_res.add_argument("--heartbeat", default="", help="file rewritten with the pid every cycle (for a supervisor)")
     p_res.add_argument("--last", type=int, default=20, help="journal entries to show")
 
     args = parser.parse_args()
