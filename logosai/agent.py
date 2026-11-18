@@ -406,13 +406,6 @@ class LogosAIAgent(ToolUseMixin, MemoryMixin, ReActMixin, PlanningMixin, MultiAg
             logger.warning(f"Failed to initialize self-assessment system: {e}")
             self._self_assessment = None
 
-    def get_capabilities(self) -> List[str]:
-        """
-        Return list of agent capabilities
-        Override in subclasses to define specific capabilities
-        """
-        return []
-
     def get_domain_keywords(self) -> Dict[str, List[str]]:
         """
         Return domain-specific keywords

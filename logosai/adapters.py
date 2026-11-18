@@ -6,8 +6,11 @@ import os
 import sys
 import asyncio
 import importlib
+import logging
 from typing import Any, Dict, List, Optional, Callable, Type, Union
 from dataclasses import dataclass, field
+
+logger = logging.getLogger(__name__)
 
 # 경로 추가
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -181,8 +184,10 @@ class LegacyAgentWrapper(LogosAIAgent):
             except Exception as e:
                 logger.error(f"기존 에이전트 종료 중 오류: {str(e)}")
         
-        # 상위 클래스 종료
-        await super().shutdown()
+        # 상위 클래스 종료 — LogosAIAgent 에는 shutdown 이 없다. 있는 부모일 때만 부른다
+        parent_shutdown = getattr(super(), "shutdown", None)
+        if parent_shutdown is not None:
+            await parent_shutdown()
     
     async def process_query(self, query: str, context: Dict[str, Any] = None) -> AgentResponse:
         """
