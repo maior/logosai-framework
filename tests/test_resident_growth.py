@@ -7,6 +7,8 @@ once more, and the before/after is journalled. Outages do not produce requests �
 not fix a server that is down.
 """
 import asyncio
+import json
+
 import pytest
 
 from logosai import resident as resident_module
@@ -54,12 +56,13 @@ def _paused_goal(tmp_path, *results, text="섭씨 30도는 화씨로 몇 도야?
 def _builder(result):
     calls = []
 
-    async def build(goal_text, reason):
+    async def build(goal_text, reason, rejected_agents=()):
         calls.append((goal_text, reason))
+        build.rejected.append(list(rejected_agents))
         if isinstance(result, Exception):
             raise result
         return result
-    build.calls = calls
+    build.calls, build.rejected = calls, []
     return build
 
 
@@ -207,3 +210,78 @@ def test_the_cli_offers_growth_and_takes_the_approver_from_by():
     calls = [ast.unparse(c) for c in ast.walk(tree) if isinstance(c, ast.Call) and ast.unparse(c.func) == "grow"]
     assert calls and all("by=by" in c for c in calls), calls
     assert "reject_growth" in src and resident_module.grow is grow
+
+
+# ── the agents that gave the wrong answers travel with the request ────────────
+# 2026-11-18, first approval ever run: the build stopped at "an equivalent agent already exists:
+# forge_generated_111b08e3" — the Fahrenheit→Celsius converter that had produced the three wrong
+# answers. The request carried the answers and the reasons but not who gave them, so the
+# "does this already exist?" check handed the culprit back.
+
+def _wrong_by(*agents):
+    return {**WRONG, "agents": list(agents)}
+
+
+def test_a_request_names_the_agents_behind_every_failed_answer(tmp_path):
+    _, store, _, _ = _paused_goal(tmp_path, _wrong_by("llm_search_agent", "f2c"), _wrong_by("f2c"), _wrong_by("f2c"))
+    [req] = store.growth()
+    assert [e["agents"] for e in req.evidence] == [["llm_search_agent", "f2c"], ["f2c"], ["f2c"]]
+    assert req.rejected_agents() == ["f2c"]            # in every failed run — not one that only took part once
+    assert [e["agents"] for e in store.journal() if e["event"] == "run"][0] == ["llm_search_agent", "f2c"]
+
+
+def test_the_builder_is_told_which_agents_not_to_hand_back(tmp_path):
+    _, store, _, _ = _paused_goal(tmp_path, _wrong_by("f2c"))
+    build = _builder({"ok": True, "agent_id": "c2f_new"})
+    asyncio.run(grow(store, store.growth()[0].id, by="owner", builder=build, executor=_answers(RIGHT)))
+    assert build.rejected == [["f2c"]]
+
+
+def test_runs_that_did_not_say_which_agent_answered_reject_nobody(tmp_path):
+    _, store, _, _ = _paused_goal(tmp_path, WRONG)                       # the journal format before this change
+    [req] = store.growth()
+    assert req.rejected_agents() == []
+    build = _builder({"ok": True, "agent_id": "a1"})
+    asyncio.run(grow(store, req.id, by="owner", builder=build, executor=_answers(RIGHT)))
+    assert build.rejected == [[]]
+
+
+def test_a_stored_request_without_agents_still_loads(tmp_path):
+    _, store, _, _ = _paused_goal(tmp_path, WRONG)
+    path = tmp_path / "growth.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for e in data[0]["evidence"]:
+        e.pop("agents", None)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert store.growth()[0].rejected_agents() == []
+
+
+def test_the_orchestrator_builder_sends_the_rejected_agents(monkeypatch):
+    import aiohttp
+    from logosai.resident import orchestrator_builder
+    sent = {}
+
+    class Resp:
+        status = 200
+        async def text(self):
+            return json.dumps({"created": True, "agent_id": "c2f_new"})
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *a):
+            return False
+
+    class Session:
+        def __init__(self, *a, **k):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *a):
+            return False
+        def post(self, url, json=None, headers=None):
+            sent.update(url=url, body=json)
+            return Resp()
+
+    monkeypatch.setattr(aiohttp, "ClientSession", Session)
+    out = asyncio.run(orchestrator_builder("http://x", email="boss@corp.com")("q", "why", ["f2c"]))
+    assert sent["body"] == {"query": "q", "reason": "why", "rejected_agents": ["f2c"]}
+    assert out["ok"] is True and out["agent_id"] == "c2f_new"

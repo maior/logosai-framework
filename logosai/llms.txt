@@ -96,6 +96,18 @@ failed evaluation, the resident records a request for a new agent (`store.growth
 or `logosai resident growth-approve <id>` — which builds the agent, runs the goal once more, journals
 the before/after, and resumes the goal only if that run passes. `logosai resident growth-reject <id>`
 closes it. Outages never produce a request.
+A builder is called as `builder(goal_text, reason, rejected_agents)`. The third argument is
+`request.rejected_agents()` — the agents that took part in every failed run (each journal entry
+records `agents`); a builder must not hand one of them back as "already exists". If any failed run
+did not record its agents, nobody is named. An orchestrator answer marked `metadata.fallback` (the
+plan never ran; a plain model answered) is a failed run, whatever its text.
+
+Plans are repaired before validation (`repair_stage_dependencies`): an agent that reads a sibling of
+its own stage moves to the next stage, and a reference to an output that is not in the plan is
+dropped when another reference remains. A declared capability gap can be offered once to general
+agents first (`absorb_gap_with_general_agent`, hook `_apply_gap_absorption`, off by default in the
+SDK planner); each question leaves a `plan.gap_check` span. A planner that calls a provider client
+directly should report the call with `report_planner_usage` so its cost is counted.
 `orchestrator_executor` passes the run's trace in the request context so the orchestration appears
 under that span.
 

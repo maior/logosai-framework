@@ -19,6 +19,7 @@ LLM 에 보내는 프롬프트 전부와 최종 계획이 이전과 바이트 �
 
 import json
 import logging
+import re
 import time
 import uuid
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
@@ -219,6 +220,80 @@ async def enforce_fit_gate(
     }}, {"unfit": unfit, "outcome": "gap"}
 
 
+GAP_ABSORB_PROMPT = """사용자 요청을 처리할 전문 에이전트가 없다는 판정이 나왔습니다. 새 에이전트를 만들기 전에,
+아래 범용 에이전트가 이 요청의 답을 스스로 답을 낼 수 있는지 확인합니다.
+
+사용자 요청: {query}
+
+범용 에이전트:
+{candidates}
+
+할 수 있는 경우: 답이 글이나 숫자로 끝나는 요청 — 계산, 단위·형식·부호 변환, 규칙에 따른 판정·검증, 설명, 글쓰기.
+할 수 없는 경우: 무엇을 보내거나 저장하거나 조작해야 하는 요청(메일·메신저·파일·캘린더·앱), 지금 시점의 외부 데이터를
+가져와야 하는 요청(시세·날씨·검색·특정 서비스의 내 정보), 에이전트나 프로그램을 만들어 달라는 요청.
+
+이 요청의 답을 스스로 답을 낼 수 있는 에이전트가 있으면 그 agent_id 하나만, 없으면 NONE 이라고만 답하세요."""
+
+
+async def absorb_gap_with_general_agent(
+    query: str,
+    plan_data: Dict[str, Any],
+    general_agents: Dict[str, str],
+    llm_invoke,
+) -> tuple:
+    """A declared gap is checked once against the general agents. Returns ``(plan_data, agent_id)``.
+
+    A gap opens the path that builds a new agent. Measured 2026-11-19: with narrow agents registered,
+    15 of 48 neighbouring questions ("150 pounds in kilograms", next to a kg→lb agent) ended in a gap,
+    while a general agent asked directly answered 21 of 22 correctly — the capability was there and
+    nobody asked. If one of ``general_agents`` (id → description) is named, the plan becomes that
+    agent alone and the gap is lifted; ``agent_id`` is "" when nothing changed.
+
+    Left alone: no gap; a gap that needs an outside resource (``required_resources``); agents the gap
+    already lists as unable (``rejected_agents``); an answer that is not exactly a candidate's id; a
+    failed call. Requests that explicitly ask for an agent to be made are the caller's to exclude.
+    """
+    gap = plan_data.get("capability_gap")
+    if not _gap_declared(plan_data) or not isinstance(gap, dict) or gap.get("required_resources"):
+        return plan_data, ""
+    rejected = {str(a) for a in (gap.get("rejected_agents") or [])}
+    candidates = {a: d for a, d in (general_agents or {}).items() if a not in rejected}
+    if not candidates:
+        return plan_data, ""
+    listing = "\n".join(f"- {a}: {(d or '').strip()[:300]}" for a, d in candidates.items())
+    asked_at = time.time()
+
+    def seen(outcome: str, agent: str = "", ok: bool = True) -> None:
+        """물을 때마다 span 한 줄 — 걷힌 것·남은 것·묻지 못한 것을 로그가 아니라 관측에서 센다."""
+        try:
+            from ..utils.trace_span import TraceSpan
+            TraceSpan.record(name="plan.gap_check", started_at=asked_at, input_text=query[:200],
+                             output=agent or "NONE", success=ok, stage="plan",
+                             metadata={"outcome": outcome, "agent": agent, "candidates": len(candidates)})
+        except Exception:
+            pass
+
+    try:
+        answer = str(await llm_invoke(GAP_ABSORB_PROMPT.format(query=query[:800], candidates=listing)))
+    except Exception as e:  # an unanswered question leaves the gap as it was
+        logger.warning(f"[GapAbsorb] 판정 실패: {e}")
+        seen("failed", ok=False)
+        return plan_data, ""
+    chosen = answer.strip().strip("`\"' ")
+    if chosen not in candidates:
+        seen("kept")
+        return plan_data, ""
+    seen("absorbed", chosen)
+    logger.info(f"[GapAbsorb] gap → {chosen} (query: {query[:40]})")
+    return {**plan_data,
+            "workflow_strategy": "sequential",
+            "stages": [{"stage_id": 1, "execution_type": "sequential", "agents": [
+                {"agent_id": chosen, "sub_query": query, "input_from": None}]}],
+            "capability_gap": None,
+            "reasoning": f"{plan_data.get('reasoning') or ''} [gap 선언을 범용 에이전트 {chosen} 가 받음: "
+                         f"{str(gap.get('reason') or '')[:120]}]".strip()}, chosen
+
+
 def backfill_gap_for_empty_plan(query: str, plan_data: Dict[str, Any]) -> Dict[str, Any]:
     """빈 stages + capability_gap 미선언 → gap 백필 (2026-07-11).
 
@@ -319,6 +394,154 @@ def merge_independent_stages(stages: List[Dict[str, Any]]) -> List[Dict[str, Any
     # 현재 input_from 형식이 "stage_N.agent_id" 인데 stage 번호 변경이 일어남.
     # 안전성: ExecutionEngine 이 stage 번호 의존성보다는 stage 순서로 처리한다고 가정 (검증 필요).
     # 단, 1-agent → parallel 병합은 stage 1 에서 일어나므로 stage 1 이름은 유지됨.
+    return out
+
+
+
+def report_planner_usage(model: str, prompt: str, duration_ms: float, response: Any = None,
+                          error: Optional[BaseException] = None, provider: str = "google") -> None:
+    """플래너의 모델 호출 한 번을 비용 콜백에 보고한다 (2026-11-18).
+
+    제공사 클라이언트를 직접 부르는 플래너(예: Logos 의 Gemini 플래너)는 `LLMClient` 가 하는
+    보고를 스스로 해야 한다 — 빠져 있던 동안 요청마다 가장 큰 호출이 비용 집계에 없었다.
+    모양은 `LLMClient` 가 내는 것과 같다: 운영은 logos_api 가 건 콜백으로 Pulse 에, 회귀
+    하네스는 자기 계수기로 받는다. 토큰 수를 못 읽으면 0 — 추정해 넣지 않는다.
+    보고가 실패해도 계획은 계속된다.
+    """
+    try:
+        from logosai.utils.llm_client import LLMClient
+        callback = LLMClient._metrics_callback
+        if not callback:
+            return
+        usage = getattr(response, "usage_metadata", None)
+
+        def count(name: str) -> int:
+            try:
+                return int(getattr(usage, name, 0) or 0)
+            except (TypeError, ValueError):
+                return 0
+        data = {
+            "model": model, "provider": provider,
+            "input_tokens": count("prompt_token_count"),
+            # 생각 토큰은 출력 단가로 청구된다 — 빼면 gemini-2.5 의 비용이 낮게 잡힌다
+            "output_tokens": count("candidates_token_count") + count("thoughts_token_count"),
+            "duration_ms": duration_ms, "success": error is None,
+            "prompt_preview": str(prompt or "")[:200],
+        }
+        if error is not None:
+            data["error"] = str(error)[:300]
+        callback(data)
+    except Exception:
+        pass
+
+
+_STAGE_REF = re.compile(r"^stage_(\d+)(?:\.(.+))?$")
+
+
+def repair_stage_dependencies(stages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """뜻은 맞고 배치만 틀린 계획을 검증 전에 바로잡는다. 바꿀 것이 없으면 받은 것을 그대로 돌려준다.
+
+    작은 모델이 "A 를 한 뒤 그 결과로 B" 를 한 단계에 A·B 를 나란히 두고 B 의 input_from 에
+    A 를 적는 식으로 쓴다 (2026-11-18 실측: 18회 중 8회). 검증기는 거절만 하므로 요청이 통째로
+    실패했다. 고치는 것은 둘뿐이다:
+
+      · 같은 단계의 형제를 참조하는 에이전트 → 바로 다음 단계로 내린다 (뒤 단계 번호·참조도 따라간다)
+      · 계획에 없는 출력을 가리키는 참조 → 다른 참조가 남을 때만 지운다
+
+    서로를 참조하는 단계, 하나뿐인 입력이 없는 출력인 경우는 뜻을 알 수 없어 건드리지 않는다.
+    """
+    if not isinstance(stages, list) or not stages:
+        return stages
+    try:
+        return _repair_stage_dependencies(stages)
+    except Exception as e:                       # 보정은 덤이다 — 실패하면 원래 계획을 검증기에 맡긴다
+        logger.warning(f"[QueryPlanner] stage dependency repair skipped: {e}")
+        return stages
+
+
+def _repair_stage_dependencies(stages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if not all(isinstance(s, dict) and isinstance(s.get("stage_id"), int)
+               and all(isinstance(a, dict) for a in s.get("agents") or []) for s in stages):
+        return stages
+
+    def refs(agent: Dict[str, Any]) -> List[Tuple[int, Optional[str]]]:
+        raw = agent.get("input_from")
+        found = []
+        for r in raw if isinstance(raw, list) else []:
+            m = _STAGE_REF.match(r) if isinstance(r, str) else None
+            if m:
+                found.append((int(m.group(1)), m.group(2)))
+        return found
+
+    # 1) 형제를 참조하는 에이전트를 다음 단계로 내린다. pieces: (원래 단계 번호, 단계)
+    pieces: List[Tuple[int, Dict[str, Any]]] = []
+    for stage in stages:
+        sid, current = stage["stage_id"], dict(stage, agents=[dict(a) for a in stage.get("agents") or []])
+        first = True                                    # 단계 전체 참조("stage_N")는 원래 단계에서만 형제 참조다
+        while True:
+            ids = {a.get("agent_id") for a in current["agents"]}
+            late = [a for a in current["agents"]
+                    if any(n == sid and ((name is None and first) or (name in ids and name != a.get("agent_id")))
+                           for n, name in refs(a))]
+            if not late or len(late) == len(current["agents"]):
+                break
+            current["agents"] = [a for a in current["agents"] if a not in late]
+            if len(current["agents"]) == 1:
+                current["execution_type"] = "sequential"
+            pieces.append((sid, current))
+            first = False
+            current = {"stage_id": sid, "agents": late,
+                       "execution_type": "parallel" if len(late) > 1 else "sequential"}
+        pieces.append((sid, current))
+
+    changed = len(pieces) != len(stages)
+    if changed:
+        where: Dict[Tuple[int, Any], int] = {}          # (원래 단계, 에이전트) → 새 단계 번호
+        last_piece: Dict[int, int] = {}
+        for new_id, (sid, piece) in enumerate(pieces, 1):
+            for a in piece["agents"]:
+                where[(sid, a.get("agent_id"))] = new_id
+            last_piece[sid] = new_id
+        for new_id, (sid, piece) in enumerate(pieces, 1):
+            for a in piece["agents"]:
+                if not isinstance(a.get("input_from"), list):
+                    continue
+                rewritten = []
+                for r in a["input_from"]:
+                    m = _STAGE_REF.match(r) if isinstance(r, str) else None
+                    if m and m.group(2) is not None and (int(m.group(1)), m.group(2)) in where:
+                        r = f"stage_{where[(int(m.group(1)), m.group(2))]}.{m.group(2)}"
+                    elif m and m.group(2) is None and int(m.group(1)) in last_piece:
+                        n = int(m.group(1))             # 단계 전체 참조: 같은 단계에서 왔으면 바로 앞 조각
+                        r = f"stage_{new_id - 1 if n == sid and new_id > 1 else last_piece[n]}"
+                    rewritten.append(r)
+                a["input_from"] = rewritten
+            piece["stage_id"] = new_id
+
+    out = [piece for _, piece in pieces]
+
+    # 2) 계획에 없는 출력을 가리키는 참조 — 다른 참조가 남을 때만 지운다
+    available = {(s["stage_id"], a.get("agent_id")) for s in out for a in s["agents"]}
+    for s in out:
+        for a in s["agents"]:
+            raw = a.get("input_from")
+            if not isinstance(raw, list):
+                continue
+
+            def dangling(r: Any) -> bool:
+                m = _STAGE_REF.match(r) if isinstance(r, str) else None
+                return bool(m and m.group(2) is not None and (int(m.group(1)), m.group(2)) not in available)
+            kept = [r for r in raw if not dangling(r)]
+            if kept and len(kept) != len(raw):
+                logger.info(f"  Dependency repair: {a.get('agent_id')} — 계획에 없는 참조 제거 "
+                            f"{[r for r in raw if dangling(r)]}")
+                a["input_from"] = kept
+                changed = True
+
+    if not changed:
+        return stages
+    if len(out) != len(stages):
+        logger.info(f"  Dependency repair: {len(stages)} → {len(out)} stages (같은 단계 형제 의존을 다음 단계로)")
     return out
 
 
@@ -459,6 +682,9 @@ class QueryPlanner:
             # 빈 계획 + gap 미선언 → gap 백필 (validator 재시도 낭비 방지)
             plan_data = backfill_gap_for_empty_plan(query, plan_data)
 
+            # gap 을 선언하기 전에 범용 에이전트가 답할 수 있는지 (조직별 — 기본 없음)
+            plan_data = await self._apply_gap_absorption(query, plan_data)
+
             # Build ExecutionPlan from parsed data
             plan = self._build_execution_plan(query, plan_data, plan_id)
 
@@ -500,6 +726,11 @@ class QueryPlanner:
     ) -> Dict[str, Any]:
         """단일 에이전트 계획의 적합 판정 (`enforce_fit_gate`). 기본: 없음 —
         어떤 에이전트가 범용이라 판정에서 빠지는지는 조직의 레지스트리가 정한다."""
+        return plan_data
+
+    async def _apply_gap_absorption(self, query: str, plan_data: Dict[str, Any]) -> Dict[str, Any]:
+        """선언된 gap 을 범용 에이전트에 한 번 묻기 (`absorb_gap_with_general_agent`). 기본: 없음 —
+        어떤 에이전트가 범용인지는 조직의 레지스트리가 정한다."""
         return plan_data
 
     def _explicit_gap(self, query: str) -> Optional[Dict[str, Any]]:
@@ -597,7 +828,7 @@ class QueryPlanner:
         """
 
         raw_stages = plan_data.get("stages", [])
-        merged_stages = merge_independent_stages(raw_stages)
+        merged_stages = repair_stage_dependencies(merge_independent_stages(raw_stages))
 
         # workflow_strategy 도 함께 갱신 (병합 결과 반영)
         workflow_strategy = plan_data.get("workflow_strategy", "sequential")

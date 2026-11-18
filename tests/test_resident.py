@@ -253,6 +253,22 @@ def test_an_error_in_the_final_result_is_a_failed_run():
     assert "invalid UUID" in judge(out)
 
 
+def test_a_fallback_answer_is_a_failed_run_even_though_it_has_text_and_code_zero():
+    """2026-11-18: 계획이 거절되면 오케스트레이터가 일반 모델의 답(가정 환율)을 code 0 으로 보냈고,
+    상주 에이전트는 그것을 끝난 실행으로 적었다 — 6회전 중 3회."""
+    out = parse_orchestrator_stream(_sse(("final_result", {"code": 0, "data": {
+        "result": "환율을 1,300원으로 가정하면 195,000원입니다.", "agent_results": [],
+        "metadata": {"fallback": True, "reason": "agent_unavailable"}}})))
+    assert out["answer"].startswith("환율을")          # 답은 일지에 남긴다 — 무엇이 나갔는지 보여야 한다
+    assert "fallback" in judge(out) and "agent_unavailable" in judge(out)
+
+
+def test_an_ordinary_answer_with_other_metadata_is_not_called_a_fallback():
+    out = parse_orchestrator_stream(_sse(("final_result", {"code": 0, "data": {
+        "result": "200,325원입니다.", "metadata": {"fallback": False, "trace_id": "t"}}})))
+    assert "fallback" not in out and judge(out) == ""
+
+
 # ── observability: a run is visible in Pulse ──────────────────────────────────
 # The resident had no trace of its own: only what the orchestrator recorded on its side. A run now
 # leaves a span (the root of that run's trace), an execution row keyed by that span, and — on the

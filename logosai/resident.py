@@ -72,12 +72,22 @@ class GrowthRequest:
     goal_id: str
     goal: str
     reason: str
-    evidence: List[Dict[str, Any]]    # the failed runs: {"ts", "reason", "answer"}
+    evidence: List[Dict[str, Any]]    # the failed runs: {"ts", "reason", "answer", "agents"}
     status: str = "proposed"
     decided_by: str = ""
     agent_id: str = ""
     outcome: str = ""
     retry_ok: Optional[bool] = None   # None until the goal has been run again after a build
+
+    def rejected_agents(self) -> List[str]:
+        """The agents that took part in every failed run. A new agent is being asked for because their
+        answers were wrong, so the builder must not hand one of them back as "already exists"
+        (2026-11-18: it did — the first approved request returned the converter that had failed).
+        Runs recorded without agents name nobody."""
+        runs = [[str(a) for a in (e.get("agents") or [])] for e in self.evidence]
+        if not runs or not all(runs):
+            return []
+        return [a for a in dict.fromkeys(runs[0]) if all(a in r for r in runs[1:])]
 
 
 def default_root(name: str) -> Path:
@@ -190,7 +200,8 @@ class ResidentStore:
             id=uuid.uuid4().hex[:8], goal_id=goal.id, goal=goal.text,
             reason=f"{len(evidence)} answers in a row failed evaluation; last: {evidence[-1]['reason']}"[:500],
             evidence=[{"ts": e.get("ts"), "reason": str(e["reason"])[:500],
-                       "answer": str(e.get("answer") or "")[:500]} for e in evidence])
+                       "answer": str(e.get("answer") or "")[:500],
+                       "agents": [str(a) for a in (e.get("agents") or [])][:20]} for e in evidence])
         self._save_growth(requests + [request])
         return request
 
@@ -252,6 +263,13 @@ def _answer_of(result: Any) -> str:
     return content.strip() if isinstance(content, str) else ""
 
 
+def _agents_of(result: Any) -> List[str]:
+    """The agents the executor says took part, in order, without repeats. Unknown is an empty list."""
+    content = getattr(result, "content", result)
+    agents = content.get("agents") if isinstance(content, dict) else None
+    return list(dict.fromkeys(str(a) for a in agents if a))[:20] if isinstance(agents, list) else []
+
+
 def judge(result: Any) -> str:
     """Why this run failed, or "" if it produced an answer. Stricter than ``failure_reason`` alone:
     a result whose own evaluation did not pass, or that carries no answer, is not a completed run."""
@@ -260,6 +278,8 @@ def judge(result: Any) -> str:
         return reason
     content = getattr(result, "content", result)
     if isinstance(content, dict):
+        if content.get("fallback"):
+            return f"orchestrator fallback answer, the plan did not run: {content['fallback']}"[:500]
         evaluation = content.get("evaluation")
         if isinstance(evaluation, dict) and evaluation.get("passed") is False:
             return f"{EVALUATION_FAILED}: {evaluation.get('reason') or 'no reason given'}"[:500]
@@ -296,12 +316,13 @@ class Resident:
         started = self._clock()
         wall = time.time()
         span = _open_span(self.name, goal)          # the executor runs inside it, so its work joins this trace
-        reason, answer = "cancelled", ""
+        reason, answer, agents = "cancelled", "", []
         try:
             try:
                 result = await self.executor(goal.text)
                 reason = judge(result)
                 answer = _answer_of(result)
+                agents = _agents_of(result)
             except asyncio.CancelledError:
                 raise
             except Exception as e:                  # an executor that raised is a failed run, not a dead resident
@@ -317,7 +338,7 @@ class Resident:
                            status="paused" if paused else goal.status)
         entry = {"event": "run", "ts": started, "resident": self.name, "goal_id": goal.id, "goal": goal.text,
                  "ok": ok, "reason": reason, "answer": answer[:ANSWER_IN_JOURNAL],
-                 "seconds": round(self._clock() - started, 3)}
+                 "agents": agents, "seconds": round(self._clock() - started, 3)}
         self.store.append_journal(entry)
         await self._tell(entry)
         if paused:
@@ -444,20 +465,21 @@ async def _flush() -> None:
 
 # ── growth ────────────────────────────────────────────────────────────────────
 
-Builder = Callable[[str, str], Awaitable[Dict[str, Any]]]
+Builder = Callable[[str, str, List[str]], Awaitable[Dict[str, Any]]]
 
 
 async def grow(store: ResidentStore, request_id: str, by: str, builder: Builder,
                executor: Executor, name: str = "") -> GrowthRequest:
     """A person approves a growth request: build the agent, run the goal once more, journal both.
 
-    ``builder(goal_text, reason)`` returns ``{"ok", "agent_id", "error"}``. The goal is resumed only
+    ``builder(goal_text, reason, rejected_agents)`` returns ``{"ok", "agent_id", "error"}``; the third
+    argument names the agents whose answers failed, so they are not offered back. The goal is resumed only
     if the run after the build passes; otherwise it stays paused and the request says why."""
     request = store.approve_growth(request_id, by)
     base = {"ts": store._clock(), "resident": name, "goal_id": request.goal_id, "goal": request.goal,
             "request_id": request.id, "by": request.decided_by}
     try:
-        built = await builder(request.goal, request.reason)
+        built = await builder(request.goal, request.reason, request.rejected_agents())
         if not isinstance(built, dict):
             built = {"ok": False, "error": "the builder returned nothing usable"}
     except asyncio.CancelledError:
@@ -511,12 +533,14 @@ def orchestrator_builder(base_url: str = "http://localhost:8090", email: str = "
                          timeout: float = 900.0) -> Builder:
     """A builder that asks a Logos orchestrator to create the agent (``/api/v1/growth/agents``).
     The orchestrator checks that ``email`` may do this; the resident's own identity may not."""
-    async def build(goal_text: str, reason: str) -> Dict[str, Any]:
+    async def build(goal_text: str, reason: str, rejected_agents: Optional[List[str]] = None) -> Dict[str, Any]:
         import aiohttp
         headers = {"X-User-Email": email} if email else {}
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
             async with session.post(base_url.rstrip("/") + "/api/v1/growth/agents",
-                                    json={"query": goal_text, "reason": reason}, headers=headers) as resp:
+                                    json={"query": goal_text, "reason": reason,
+                                          "rejected_agents": list(rejected_agents or [])},
+                                    headers=headers) as resp:
                 text = await resp.text()
                 if resp.status != 200:
                     return {"ok": False, "error": f"orchestrator returned HTTP {resp.status}: {text[:200]}"}
@@ -565,6 +589,8 @@ def parse_orchestrator_stream(text: str) -> Dict[str, Any]:
         meta = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
         if isinstance(meta.get("result_evaluation"), dict):
             evaluation = meta["result_evaluation"]
+        if meta.get("fallback") is True:        # the plan never ran: a plain model answered instead of the agents
+            out["fallback"] = str(meta.get("reason") or "no reason given")
     if isinstance(evaluation, dict) and isinstance(evaluation.get("passed"), bool) and not evaluation.get("skipped"):
         out["evaluation"] = {"passed": evaluation["passed"], "reason": str(evaluation.get("reason") or "")}
     return out
