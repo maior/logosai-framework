@@ -228,9 +228,17 @@ class AgentCollaborationManager:
             with open(self.agents_config_path, 'r', encoding='utf-8') as f:
                 config = json.load(f)
             
-            # agents 배열에서 에이전트 정보 추출
-            agents_list = config.get('agents', [])
+            # agents 는 두 형태가 있다: ACP 의 [{agent_id,...}] 와 패키지 기본
+            # 설정의 {id: {...}}. dict 를 그대로 돌면 키 문자열이 나와 전부 실패했다.
+            agents_raw = config.get('agents', [])
+            if isinstance(agents_raw, dict):
+                agents_list = [{'agent_id': k, **v} if isinstance(v, dict) else {}
+                               for k, v in agents_raw.items()]
+            else:
+                agents_list = agents_raw
             for agent_config in agents_list:
+                if not isinstance(agent_config, dict):
+                    continue
                 agent_id = agent_config.get('agent_id')
                 if agent_id:
                     self.available_agents[agent_id] = {
