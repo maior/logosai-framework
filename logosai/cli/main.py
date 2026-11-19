@@ -193,7 +193,7 @@ def _seconds(text: str) -> int:
 def cmd_resident(args):
     """A long-lived agent: standing goals, a schedule, a journal. Goals are yours to add and approve."""
     from logosai.resident import (Resident, ResidentRejected, ResidentStore, default_root, grow,
-                                  orchestrator_builder, orchestrator_executor)
+                                  orchestrator_builder, orchestrator_executor, plain_preview)
     store = ResidentStore(default_root(args.name))
     by = args.by or os.environ.get("USER", "")
     try:
@@ -252,14 +252,13 @@ def cmd_resident(args):
                 when = datetime.fromtimestamp(e.get("ts", 0)).strftime("%m-%d %H:%M")
                 mark = "ok    " if e.get("ok") else "FAILED"
                 print(f"{when} {e.get('event', 'run'):12} {mark} {e.get('goal_id', '')}  "
-                      f"{(e.get('reason') or e.get('answer') or '')[:120]}".replace("\n", " "))
+                      f"{plain_preview(e.get('reason') or e.get('answer'))}")
         elif args.action == "run":
             resident = Resident(args.name, orchestrator_executor(args.url, email=args.email), store=store)
             if args.once:
                 entries = asyncio.run(resident.tick())
                 for e in entries:
-                    print(f"{'ok' if e['ok'] else 'FAILED'} {e['goal_id']}  {(e['reason'] or e['answer'])[:160]}"
-                          .replace("\n", " "))
+                    print(f"{'ok' if e['ok'] else 'FAILED'} {e['goal_id']}  {plain_preview(e['reason'] or e['answer'])}")
                 print(f"{len(entries)} goal(s) run")
                 return 0 if all(e["ok"] for e in entries) else 1
             print(f"resident '{args.name}' → {args.url}  (goals in {store.root}; Ctrl-C to stop)", file=sys.stderr)

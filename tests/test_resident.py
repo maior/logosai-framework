@@ -439,3 +439,53 @@ def test_an_unwritable_heartbeat_does_not_stop_the_resident(tmp_path):
         await asyncio.wait_for(task, timeout=1)
     asyncio.run(main())
     assert store.goals()[0].runs == 1
+
+
+# ── what a person sees in the terminal ────────────────────────────────────────
+# 2026-11-19: `resident run --once` printed the first 160 characters of the answer as stored. For an
+# agent that answers with an HTML card that was "# 💱 환율 변환 결과 ## 📊 데이터 출처 **🌐 …" and then
+# `<div style='background:linear-gradient(…` — the amount never reached the screen. The journal keeps
+# the answer as it came; the preview is for reading.
+
+from logosai.resident import plain_preview  # noqa: E402
+
+CARD = ("# 💱 환율 변환 결과\n\n## 📊 데이터 출처\n**🌐 데이터 제공:** [네이버 환율 API](https://m.search.naver.com)\n"
+        "<div style='background:linear-gradient(135deg, #f5f7fa 0%, #e4e8f0 100%); padding:10px;'>\n"
+        "<div style='font-size:18px;'>$ 100.00</div>\n<div>→</div>\n<div>1 USD = 1,330.5000 KRW</div>\n"
+        "<div style='font-weight:bold'>₩ 133,050.00</div>\n</div>")
+
+
+def test_the_preview_of_an_html_card_shows_the_amount_not_the_markup():
+    out = plain_preview(CARD)
+    assert "₩ 133,050.00" in out and "1 USD = 1,330.5000 KRW" in out
+    assert "<div" not in out and "linear-gradient" not in out and "https://" not in out
+    assert "네이버 환율 API" in out and "**" not in out and "\n" not in out
+
+
+def test_plain_text_is_left_as_it_is():
+    assert plain_preview("섭씨 30도는 화씨 86도입니다.") == "섭씨 30도는 화씨 86도입니다."
+    assert plain_preview("3 < 5 이고 5 > 3 입니다") == "3 < 5 이고 5 > 3 입니다"          # 부등호는 태그가 아니다
+    assert plain_preview("색상 코드는 #1E90FF 입니다") == "색상 코드는 #1E90FF 입니다"     # 제목 표시가 아닌 # 은 남긴다
+    assert plain_preview("3 * 4 = 12") == "3 * 4 = 12"
+
+
+def test_a_long_answer_is_cut_and_says_so():
+    out = plain_preview("가" * 1000, limit=240)
+    assert len(out) == 240 and out.endswith("…")
+    assert plain_preview("가" * 240, limit=240) == "가" * 240
+
+
+def test_nothing_to_show_is_an_empty_string():
+    assert plain_preview("") == "" and plain_preview(None) == "" and plain_preview("<div></div>\n\n") == ""
+
+
+def test_the_cli_prints_previews_through_plain_preview():
+    """결선 — run 과 journal 두 출력이 모두 이 함수를 지난다 (한쪽만 고치면 다른 쪽은 계속 마크업을 찍는다)."""
+    import ast
+    import inspect
+    from logosai.cli import main as cli
+    tree = ast.parse(inspect.getsource(cli))
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "plain_preview"]
+    assert len(calls) >= 2
+    src = inspect.getsource(cli)
+    assert "e['answer'])[:160]" not in src and "or '')[:120]" not in src

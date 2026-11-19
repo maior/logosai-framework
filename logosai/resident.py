@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 import uuid
 from dataclasses import asdict, dataclass
@@ -261,6 +262,22 @@ def _answer_of(result: Any) -> str:
                 return value.strip()
         return ""
     return content.strip() if isinstance(content, str) else ""
+
+
+_TAG = re.compile(r"</?[A-Za-z!][^<>]*>")
+_LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+_HEADING = re.compile(r"(?:^|(?<=\s))#{1,6}\s+")
+
+
+def plain_preview(text: Any, limit: int = 240) -> str:
+    """An answer as one readable line for a terminal: markup tags, link targets, heading marks and
+    bold marks removed, whitespace collapsed, cut to ``limit`` with an ellipsis. The journal keeps the
+    answer as it came — an agent that answers with an HTML card otherwise shows its styles, not its number."""
+    s = _TAG.sub(" ", str(text or ""))
+    s = _LINK.sub(r"\1", s)
+    s = _HEADING.sub("", s).replace("**", "").replace("`", "")
+    s = " ".join(s.split())
+    return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
 def _agents_of(result: Any) -> List[str]:
