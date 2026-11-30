@@ -186,11 +186,39 @@ Supported: `openai`, `anthropic`, `google` (Gemini), `ollama`
 
 ## Installation
 
+There are two ways to install, and most people only need the first.
+
+| | What you get | When to use it |
+|---|---|---|
+| **pip** (below) | The `logosai` Python package and the `logosai` command | You want to write and run agents in your own project |
+| **Install script** ([Full Stack Quick Start](#full-stack-quick-start)) | Four repositories, a virtual environment, a database, and start/stop scripts | You want the chat web app, the API server and an agent server running on one machine |
+
+### pip
+
+Requires Python 3.11 or newer. The package is pure Python, so the same command works on macOS and Linux.
+
 ```bash
-pip install "logosai[llm]"   # Framework + LLM providers (OpenAI, Anthropic, Gemini) — start here
-pip install logosai          # Core only — bring your own provider SDK (e.g. `pip install openai`)
-pip install "logosai[all]"   # + All optional dependencies
+python3 -m venv .venv && source .venv/bin/activate   # recommended — keeps it out of the system Python
+pip install "logosai[llm]"   # framework + OpenAI, Anthropic and Gemini SDKs — start here
 ```
+
+Other variants:
+
+```bash
+pip install logosai          # core only — bring your own provider SDK (e.g. `pip install openai`)
+pip install "logosai[all]"   # every optional dependency
+```
+
+Check that it worked:
+
+```bash
+python -c "import logosai; print(logosai.__version__)"
+logosai --help
+```
+
+Then set one provider key (`export GOOGLE_API_KEY=...`, or see the note at the top for other providers) and run the first example in [Quick Start](#quick-start).
+
+On Ubuntu, `python3 -m venv` needs the `python3-venv` package (`sudo apt install python3-venv`). Ubuntu 22.04 ships Python 3.10, which is too old — install 3.11 or newer first.
 
 ## Features
 
@@ -518,6 +546,30 @@ Numbers quoted in this README that come from real models are small samples; each
 
 ## Full Stack Quick Start
 
+The install script sets up the whole platform on one machine: the web app, the API server, and an agent server with sample agents. You do not need it to use the `logosai` package — for that, `pip install` above is enough.
+
+> **Status, checked 2026-11-30 on macOS:** a fresh install runs to the end, the migrations create the database tables, and the API server, agent server and web app start. Answering chat requests needs an LLM API key, which this check did not use. The Ubuntu script has been reviewed but not run.
+
+### Before you start
+
+Install these first. The script checks for them and stops with instructions if one is missing; it does not install them for you.
+
+| | macOS | Ubuntu / Debian |
+|---|---|---|
+| Python 3.11+ | `brew install python@3.11` | 24.04 or newer: `sudo apt install python3 python3-venv` · 22.04: `sudo apt install python3.11 python3.11-venv` |
+| Node.js 18+ | `brew install node` | `curl -fsSL https://deb.nodesource.com/setup_18.x \| sudo -E bash - && sudo apt install -y nodejs` |
+| PostgreSQL 14+ | `brew install postgresql@15 && brew services start postgresql@15` | `sudo apt install postgresql && sudo systemctl start postgresql` |
+| Git | `brew install git` | `sudo apt install git` |
+| Also needed | Homebrew | `sudo` rights |
+
+Docker can stand in for PostgreSQL: if `psql` is not installed but `docker` is, the script starts a `postgres:15-alpine` container named `logosai-pg`.
+
+The script uses the first of `python3.13`, `python3.12`, `python3.11` and `python3` that is 3.11 or newer, so a `python3` that is older (3.10 on Ubuntu 22.04, 3.9 on macOS without Homebrew Python) is fine as long as a newer one is installed beside it.
+
+### Run it
+
+Run the script from a terminal to answer its questions. Without a terminal (CI, a Dockerfile, `ssh host command`) it asks nothing and uses the defaults: Personal mode, database `logosai` on `localhost:5432` as user `postgres` (no password for an existing PostgreSQL, `postgres` for the Docker one), and no API keys — add those to `logosai-api/.env` afterwards.
+
 **macOS:**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/maior/logosai-framework/main/install-macos.sh | bash
@@ -528,21 +580,78 @@ curl -fsSL https://raw.githubusercontent.com/maior/logosai-framework/main/instal
 curl -fsSL https://raw.githubusercontent.com/maior/logosai-framework/main/install-ubuntu.sh | bash
 ```
 
+It installs into `~/logosai`. To use another folder, set `LOGOSAI_DIR`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/maior/logosai-framework/main/install-macos.sh | LOGOSAI_DIR=~/work/logosai bash
+```
+
+### What the script does
+
+1. **Checks prerequisites** — Python, Node.js, npm, Git, PostgreSQL (or Docker).
+2. **Clones four repositories** into the install folder: `logosai-framework`, `logosai-ontology`, `logosai-api`, `logosai-web`. Running the script again updates them instead.
+3. **Installs dependencies** — creates `.venv`, installs the Python packages into it, and runs `npm install` for the web app.
+4. **Sets up the database and configuration** — creates the `logosai` database, writes `logosai-api/.env` and `logosai-web/.env.local`, runs the migrations, and builds the web app.
+5. **Writes the management scripts** — `start.sh`, `stop.sh`, `status.sh`, `monitor.sh`, `update.sh`.
+
+It takes a few minutes, most of it downloading packages.
+
+### What it asks you
+
+Press Enter to accept a default or skip an optional item. Everything can be changed later in `logosai-api/.env`.
+
+| Question | Default | Notes |
+|---|---|---|
+| Proceed with installation? | yes | |
+| Database host, port, user, password, name | `localhost`, `5432`, `postgres`, none, `logosai` | The script tests the connection and asks again if it fails |
+| Mode | 1 (personal) | Personal mode is for one user and uses the email you give as the login. Team mode uses Google sign-in and asks for a Google client ID and secret |
+| Your email | none | Used as the personal-mode login |
+| Google API key (Gemini) | none | Needed for the agents to answer. Get one at https://aistudio.google.com/apikey |
+| OpenAI, Anthropic, Tavily keys, Telegram bot token | none | Optional |
+| Server URL | `http://<this machine's address>:8010` | The address you will open in the browser |
+
+### What it changes outside the install folder
+
+- **macOS:** installs [Peekaboo](https://github.com/steipete/peekaboo) with Homebrew if it is missing (used by the desktop agents).
+- **Ubuntu:** runs `sudo apt-get install xdotool xclip scrot python3-tk python3-dev`. If PostgreSQL only accepts local "peer" logins, it also sets a password for the database user, adds a password-login line for `127.0.0.1` to `pg_hba.conf`, and restarts PostgreSQL.
+- **Both:** creates a database named `logosai` on the PostgreSQL server you point it at.
+
+### After it finishes
+
 ```bash
 cd ~/logosai
-./start.sh       # Start all services
-./stop.sh        # Stop all services
-./status.sh      # Check what's running
+./start.sh       # start everything
+./status.sh      # see what is running
+./stop.sh        # stop everything
+./monitor.sh     # live view of services and logs
+./update.sh      # pull the latest code and reinstall dependencies
 ```
+
+`start.sh` first stops whatever is listening on ports 8888, 8090 and 8010, then starts the three services. Logs go to `~/logosai/logs/`.
 
 | Service | Port | Description |
 |---------|------|-------------|
-| logos_web | 8010 | Next.js frontend — chat, [admin](/admin), auto reports, [architecture](/architecture) |
-| logos_api | 8090 | FastAPI backend — auth, streaming, memory, Telegram bot |
-| ACP Server | 8888 | Agent runtime — starts with the sample agents; add your own |
-| LogosPulse API | 8095 | Observability backend — execution traces, LLM metrics, costs |
-| LogosPulse UI | 8096 | Observability dashboard — span tree, feedback, learning loop |
+| logos_web | 8010 | Next.js web app — chat and admin pages |
+| logos_api | 8090 | FastAPI backend — sign-in, streaming, memory, Telegram bot |
+| ACP server | 8888 | Agent runtime — starts with the sample agents; add your own |
 | PostgreSQL | 5432 | Database |
+
+Open `http://localhost:8010` in a browser. To check the agent server on its own:
+
+```bash
+curl http://localhost:8888/jsonrpc -d '{"jsonrpc":"2.0","method":"list_agents","id":1}'
+```
+
+[LogosPulse](https://github.com/maior/logosai-pulse) (observability, ports 8095 and 8096) is a separate repository and is not installed by this script.
+
+### Known problems
+
+Measured on 2026-11-30 with a fresh install on macOS.
+
+| Problem | What you see | What to do |
+|---|---|---|
+| `import logosai` fails inside the install folder | `module 'logosai' has no attribute ...` when you start Python in `~/logosai` | Start Python from another folder, or from `~/logosai/logosai-framework` — the folder contains a link named `logosai` that Python picks up first |
+| macOS: "PostgreSQL installed but not running" although it is running | A warning during the prerequisite check | Ignore it if the connection test in step 4 succeeds |
 
 ## Requirements
 
@@ -554,7 +663,7 @@ cd ~/logosai
 
 **Desktop Agent**: macOS: Peekaboo + Accessibility · Ubuntu: xdotool, xclip, scrot
 
-**Full Stack**: Node.js 18+, PostgreSQL 14+
+**Full Stack** (install script only): Node.js 18+, PostgreSQL 14+ or Docker, Git; Homebrew on macOS
 
 ## Related Repositories
 

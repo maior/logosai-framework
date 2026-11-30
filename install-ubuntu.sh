@@ -131,6 +131,21 @@ echo -e "    ${DIM}4.${NC} Set up PostgreSQL database & run migrations"
 echo -e "    ${DIM}5.${NC} Generate ${W}start.sh${NC} / ${W}stop.sh${NC} / ${W}status.sh${NC}"
 echo ""
 
+# A terminal is needed only for the questions below. /dev/tty exists as a
+# device node even with no terminal (CI, `ssh host cmd`), and writing to it
+# then fails and stops the script under `set -e` -- so test by opening it.
+if (: </dev/tty) 2>/dev/null; then HAS_TTY=1; else HAS_TTY=0; fi
+
+# Python 3.11+. `python3` can be older (Ubuntu 22.04: 3.10, macOS system: 3.9)
+# while python3.11/3.12 is installed beside it, so try versioned names first.
+PYTHON=""
+for _py in python3.13 python3.12 python3.11 python3; do
+    if command -v "$_py" >/dev/null 2>&1 && \
+       "$_py" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+        PYTHON="$_py"; break
+    fi
+done
+
 # Helper: read from /dev/tty (works even when piped from curl)
 ask() {
     local prompt="$1" var="$2"
@@ -139,7 +154,7 @@ ask() {
 }
 
 # Confirm
-if [ -e /dev/tty ]; then
+if [ "$HAS_TTY" = 1 ]; then
     echo -ne "  ${BOLD}Proceed with installation?${NC} ${DIM}[Y/n]${NC} " >/dev/tty
     read -n 1 -r REPLY </dev/tty 2>/dev/null || REPLY="y"
     echo "" >/dev/tty
@@ -160,22 +175,22 @@ MISSING=0
 PG_OK=0
 
 # ── Python ──
-if command -v python3 &>/dev/null; then
-    PY_VER=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+if [ -n "$PYTHON" ] || command -v python3 &>/dev/null; then
+    PY_VER=$("${PYTHON:-python3}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
     PY_MAJOR=$(echo "$PY_VER" | cut -d. -f1)
     PY_MINOR=$(echo "$PY_VER" | cut -d. -f2)
     if [ "$PY_MAJOR" -ge 3 ] && [ "$PY_MINOR" -ge 11 ]; then
         ok "Python ${W}$PY_VER${NC}"
 
         # Check venv module (Ubuntu requires python3.x-venv package)
-        if ! python3 -c "import venv" 2>/dev/null; then
+        if ! "$PYTHON" -c "import venv, ensurepip" 2>/dev/null; then
             fail "Python venv module not found"
             dim "    Install: ${W}sudo apt install python${PY_VER}-venv${NC}"
             MISSING=1
         fi
 
         # Check pip
-        if ! python3 -m pip --version &>/dev/null; then
+        if ! "$PYTHON" -c "import ensurepip" &>/dev/null; then
             fail "pip not found"
             dim "    Install: ${W}sudo apt install python3-pip${NC}"
             MISSING=1
@@ -186,7 +201,7 @@ if command -v python3 &>/dev/null; then
         MISSING=1
     fi
 else
-    fail "python3 not found"
+    fail "Python 3.11+ not found"
     dim "    Install: ${W}sudo apt install python3.11 python3.11-venv python3-pip${NC}"
     MISSING=1
 fi
@@ -325,7 +340,7 @@ step "Installing dependencies"
 # Python venv
 if [ ! -d ".venv" ]; then
     echo -ne "  ${DIM}Creating virtual environment...${NC}\r"
-    python3 -m venv .venv
+    "$PYTHON" -m venv .venv
 fi
 source .venv/bin/activate
 ok "Python venv ${DIM}(.venv — $(python --version))${NC}"
@@ -441,7 +456,7 @@ if [ "$PG_OK" -eq 2 ]; then
     DB_PORT="5432"
     DB_NAME="logosai"
 
-    if [ -e /dev/tty ]; then
+    if [ "$HAS_TTY" = 1 ]; then
         ask "  ${C}◆${NC} DB password ${DIM}(default: postgres):${NC} " INPUT_DB_PASS
         DB_PASS="${INPUT_DB_PASS:-postgres}"
     fi
@@ -489,7 +504,7 @@ elif [ "$PG_OK" -eq 1 ]; then
     DB_NAME="logosai"
     DB_CONNECTED=false
 
-    if [ -e /dev/tty ]; then
+    if [ "$HAS_TTY" = 1 ]; then
         ask "  ${C}◆${NC} DB host ${DIM}(default: localhost):${NC} " INPUT_DB_HOST
         DB_HOST="${INPUT_DB_HOST:-localhost}"
 
@@ -554,7 +569,7 @@ elif [ "$PG_OK" -eq 1 ]; then
 
         # Other failures
         warn "Connection failed (user=${DB_USER} host=${DB_HOST}:${DB_PORT})"
-        if [ "$attempt" -lt 3 ] && [ -e /dev/tty ]; then
+        if [ "$attempt" -lt 3 ] && [ "$HAS_TTY" = 1 ]; then
             echo ""
             dim "  Please re-enter credentials:"
             ask "  ${C}◆${NC} DB user ${DIM}(current: ${DB_USER}):${NC} " INPUT_DB_USER
@@ -594,7 +609,7 @@ fi
 dim "  ${DIM}Stored: $(grep '^DATABASE_URL=' logosai-api/.env 2>/dev/null | sed 's/.*:.*@/@/' | head -1)${NC}"
 
 # ── Configuration Setup ──
-if [ -e /dev/tty ]; then
+if [ "$HAS_TTY" = 1 ]; then
     echo ""
     info "Configuration ${DIM}(press Enter to skip / keep default)${NC}"
     echo ""
@@ -849,7 +864,7 @@ _check_env_key() {
     fi
 }
 
-if [ -e /dev/tty ]; then
+if [ "$HAS_TTY" = 1 ]; then
     _google_key=$(grep "^GOOGLE_API_KEY=" "$DIR/logosai-api/.env" 2>/dev/null | cut -d= -f2-)
     if [ -z "$_google_key" ] || echo "$_google_key" | grep -q "^your-"; then
         echo -e "  ${DIM}──── Configuration ────${NC}" >/dev/tty
