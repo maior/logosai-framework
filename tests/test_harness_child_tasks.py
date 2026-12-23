@@ -45,7 +45,7 @@ class _FakeLimiter:
 def env(monkeypatch):
     """가짜 제공자 + 이벤트 수집 + 전역 가드레일 격리."""
     for k in ("LOGOSAI_HARNESS_NEW_PATHS", "LOGOSAI_HARNESS_CHILD_TASKS",
-              "LOGOSAI_HARNESS", "LOGOSAI_HARNESS_MAX_TOKENS"):
+              "LOGOSAI_HARNESS_STREAM", "LOGOSAI_HARNESS", "LOGOSAI_HARNESS_MAX_TOKENS"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("LOGOSAI_HARNESS_MAX_CALLS", "3")
     monkeypatch.setenv("LOGOSAI_HARNESS_TIMEOUT", "30")
@@ -114,13 +114,12 @@ def _agent(body, seen):
 SHAPES = ["wait_for", "gather"]
 
 
-# ── observe (기본) ───────────────────────────────────────────────────────
+# ── observe (명시 — 2026-12-11 부터 기본은 enforce) ──────────────────────
 
 @pytest.mark.parametrize("shape", SHAPES)
-@pytest.mark.parametrize("mode", [None, "observe", "enforc"])  # 오타는 observe
+@pytest.mark.parametrize("mode", ["observe", "enforc"])  # 오타는 observe
 async def test_observe_child_calls_all_run_and_would_block_once(env, monkeypatch, shape, mode):
-    if mode:
-        monkeypatch.setenv("LOGOSAI_HARNESS_CHILD_TASKS", mode)
+    monkeypatch.setenv("LOGOSAI_HARNESS_CHILD_TASKS", mode)
     seen = {}
     r = await _agent(lambda llm: _children(llm, 10, shape), seen).process("q")
     assert r == "done"                       # 막히지 않았다
@@ -147,8 +146,10 @@ async def test_observe_under_cap_is_silent(env):
 # ── enforce ──────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("shape", SHAPES)
-async def test_enforce_child_calls_blocked_at_cap(env, monkeypatch, shape):
-    monkeypatch.setenv("LOGOSAI_HARNESS_CHILD_TASKS", "enforce")
+@pytest.mark.parametrize("mode", [None, "enforce"])      # 값이 없으면 enforce
+async def test_enforce_child_calls_blocked_at_cap(env, monkeypatch, shape, mode):
+    if mode:
+        monkeypatch.setenv("LOGOSAI_HARNESS_CHILD_TASKS", mode)
     seen = {}
     r = await _agent(lambda llm: _children(llm, 10, shape), seen).process("q")
     assert env.plain == 3                    # 4번째는 제공자에 닿지 못했다
@@ -249,6 +250,7 @@ def _token_env(env, monkeypatch):
 
 
 async def test_observe_token_cap_via_child_tasks(env, monkeypatch):
+    monkeypatch.setenv("LOGOSAI_HARNESS_CHILD_TASKS", "observe")
     _token_env(env, monkeypatch)
     seen = {}
     assert await _agent(lambda llm: _children(llm, 5, "wait_for"), seen).process("q") == "done"
@@ -289,7 +291,9 @@ def _mixed(child_tail):
     return body
 
 
-async def test_observe_mixed_owner_child_tool(env):
+async def test_observe_mixed_owner_child_tool(env, monkeypatch):
+    monkeypatch.setenv("LOGOSAI_HARNESS_CHILD_TASKS", "observe")
+    monkeypatch.setenv("LOGOSAI_HARNESS_NEW_PATHS", "observe")
     seen = {}
     assert await _agent(_mixed(1), seen).process("q") == "done"
     assert (seen["calls"], seen["child_calls"], seen["tool_calls"]) == (1, 2, 1)
@@ -298,15 +302,18 @@ async def test_observe_mixed_owner_child_tool(env):
     assert wb[0][3]["path"] == "child_task"
 
 
-async def test_observe_mixed_exactly_at_cap_is_silent(env):
+async def test_observe_mixed_exactly_at_cap_is_silent(env, monkeypatch):
+    monkeypatch.setenv("LOGOSAI_HARNESS_CHILD_TASKS", "observe")
+    monkeypatch.setenv("LOGOSAI_HARNESS_NEW_PATHS", "observe")
     seen = {}
     assert await _agent(_mixed(0), seen).process("q") == "done"
     assert (seen["calls"], seen["child_calls"], seen["tool_calls"]) == (1, 1, 1)  # 대조군
     assert env.events == []
 
 
-async def test_observe_owner_call_notices_combined_overrun(env):
+async def test_observe_owner_call_notices_combined_overrun(env, monkeypatch):
     """자식 2 + 소유 2 (상한 3): 넘기는 호출이 소유 태스크여도 관측돼야 한다."""
+    monkeypatch.setenv("LOGOSAI_HARNESS_CHILD_TASKS", "observe")
     seen = {}
 
     async def body(llm):
@@ -323,6 +330,7 @@ async def test_observe_owner_call_notices_combined_overrun(env):
 async def test_enforce_mixed_tool_observe_calls_do_not_eat_the_cap(env, monkeypatch):
     """도구 경로가 observe 면 도구 호출은 상한을 갉아먹지 않는다(기존 규칙 그대로)."""
     monkeypatch.setenv("LOGOSAI_HARNESS_CHILD_TASKS", "enforce")
+    monkeypatch.setenv("LOGOSAI_HARNESS_NEW_PATHS", "observe")
     r = await _agent(_mixed(5), {}).process("q")
     assert (env.plain, env.tools) == (3, 1)  # 소유 1 + 자식 2 = 3, 그다음 자식에서 차단
     assert "LLM call budget exceeded: 4/3" in str(r.message)

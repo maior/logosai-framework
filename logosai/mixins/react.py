@@ -99,7 +99,7 @@ Always think step by step. Never skip the Thought step."""
         messages = [{"role": "system", "content": react_system}]
         messages.append({"role": "user", "content": query})
 
-        from .tool_use import tool_turn, tool_answer, loop_span
+        from .tool_use import tool_turn, tool_answer, loop_span, tool_timeout
         import time as _clock
         _loop_t0 = _clock.time()
         trace = []
@@ -171,9 +171,11 @@ Always think step by step. Never skip the Thought step."""
                             result = await asyncio.wait_for(
                                 executor(**tc.args) if asyncio.iscoroutinefunction(executor)
                                 else asyncio.to_thread(executor, **tc.args),
-                                timeout=10,
+                                timeout=tool_timeout(),
                             )
                             result_str = str(result)
+                        except asyncio.TimeoutError:  # str(e) 가 빈 문자열이다
+                            result_str = f"Error: '{tc.name}' timed out after {tool_timeout():g} seconds"
                         except Exception as e:
                             result_str = f"Error: {e}"
                     else:

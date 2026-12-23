@@ -29,11 +29,12 @@ import os
 import re
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from .agent_outcome import failure_reason
+from .gaps import evidence_brief, sync_growth
 
 MIN_INTERVAL = 60                 # seconds; a resident is not a polling loop
 MAX_GOALS = 50
@@ -79,6 +80,12 @@ class GrowthRequest:
     agent_id: str = ""
     outcome: str = ""
     retry_ok: Optional[bool] = None   # None until the goal has been run again after a build
+    built_ts: Optional[float] = None
+    retry_ts: Optional[float] = None
+    retry_agents: List[str] = field(default_factory=list)   # who answered the run after the build
+    graph_state: str = ""             # how far the ontology has been told (logosai.gaps)
+    set_aside: List[str] = field(default_factory=list)      # offered back as "already exists" after failing here
+    retracted_by: str = ""            # who took back "the goal passed after the build" (retract_growth)
 
     def rejected_agents(self) -> List[str]:
         """The agents that took part in every failed run. A new agent is being asked for because their
@@ -89,6 +96,10 @@ class GrowthRequest:
         if not runs or not all(runs):
             return []
         return [a for a in dict.fromkeys(runs[0]) if all(a in r for r in runs[1:])]
+
+    def failed_here(self) -> List[str]:
+        """Every agent that took part in at least one of the failed runs."""
+        return list(dict.fromkeys(str(a) for e in self.evidence for a in (e.get("agents") or [])))
 
 
 def default_root(name: str) -> Path:
@@ -209,8 +220,28 @@ class ResidentStore:
     def approve_growth(self, request_id: str, by: str) -> GrowthRequest:
         return self._decide_growth(request_id, by, "approved")
 
-    def reject_growth(self, request_id: str, by: str) -> GrowthRequest:
-        return self._decide_growth(request_id, by, "rejected")
+    def reject_growth(self, request_id: str, by: str, reason: str = "") -> GrowthRequest:
+        request = self._decide_growth(request_id, by, "rejected")
+        return self._update_growth(request.id, outcome=reason.strip()[:500]) if reason.strip() else request
+
+    def retract_growth(self, request_id: str, by: str, reason: str) -> GrowthRequest:
+        """A person takes back "the goal passed after the build": the run that passed was wrong.
+
+        The request stays built (the agent exists), the retry is recorded as failed, and the goal is
+        paused. 2026-12-14: a made-up value passed evaluation and closed a gap; nothing could undo it."""
+        by, reason = (by or "").strip(), (reason or "").strip()
+        if not by or not reason:
+            raise ResidentRejected("taking back a closure needs a name and a reason")
+        current = self.growth_request(request_id)
+        if current.status != "built" or current.retry_ok is not True:
+            raise ResidentRejected(f"growth request {request_id} is not closed on a passed run")
+        request = self._update_growth(request_id, retry_ok=False, retracted_by=by,
+                                      outcome=f"taken back by {by}: {reason}"[:500])
+        if any(g.id == request.goal_id for g in self.goals()):
+            self.pause_goal(request.goal_id)
+        self.append_journal({"ts": self._clock(), "event": "growth_retracted", "ok": False, "by": by,
+                             "goal_id": request.goal_id, "request_id": request.id, "reason": reason[:500]})
+        return request
 
     def _decide_growth(self, request_id: str, by: str, status: str) -> GrowthRequest:
         if not (by or "").strip():
@@ -387,6 +418,7 @@ class Resident:
         await _report_event("resident.growth_proposed", self.name,
                             {"goal_id": goal.id, "goal": goal.text, "request_id": request.id,
                              "reason": request.reason})
+        await _tell_graph(self.store, self.name)
 
     async def _tell(self, entry: Dict[str, Any]) -> None:
         if self.notify is None:
@@ -482,6 +514,16 @@ async def _flush() -> None:
 
 # ── growth ────────────────────────────────────────────────────────────────────
 
+async def _tell_graph(store: "ResidentStore", name: str) -> None:
+    """Write the growth requests to the ontology as gaps, if one is configured. Never raises."""
+    try:
+        await sync_growth(store, name)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        pass
+
+
 Builder = Callable[[str, str, List[str]], Awaitable[Dict[str, Any]]]
 
 
@@ -495,24 +537,42 @@ async def grow(store: ResidentStore, request_id: str, by: str, builder: Builder,
     request = store.approve_growth(request_id, by)
     base = {"ts": store._clock(), "resident": name, "goal_id": request.goal_id, "goal": request.goal,
             "request_id": request.id, "by": request.decided_by}
-    try:
-        built = await builder(request.goal, request.reason, request.rejected_agents())
-        if not isinstance(built, dict):
-            built = {"ok": False, "error": "the builder returned nothing usable"}
-    except asyncio.CancelledError:
-        raise
-    except Exception as e:
-        built = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+    rejected = request.rejected_agents()
+    # every agent that answered a failed run of this goal, in this request or an earlier one
+    failed_here = {a for q in store.growth() if q.goal_id == request.goal_id for a in q.failed_here()}
+    for _ in range(len(failed_here) + 1):
+        try:
+            # the builder gets the failed answers themselves, not only their count
+            built = await builder(request.goal, f"{request.reason}\n{evidence_brief(request)}".strip(),
+                                  list(rejected))
+            if not isinstance(built, dict):
+                built = {"ok": False, "error": "the builder returned nothing usable"}
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            built = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        # "It already exists" naming an agent that answered one of the failed runs is not an answer:
+        # that agent was tried on this goal and the run failed. Set it aside and ask once more. An agent
+        # that never ran this goal is left alone — nothing here shows it cannot do it.
+        offered = str(built.get("reused") or "")
+        if built.get("ok") or not offered or offered in rejected or offered not in failed_here:
+            break
+        rejected.append(offered)
+        request = store._update_growth(request.id, set_aside=[*request.set_aside, offered])
+        store.append_journal({**base, "event": "growth_set_aside", "agent_id": offered,
+                              "reason": "offered as already existing, but it took part in a failed run"})
     agent_id = str(built.get("agent_id") or "")
     if not built.get("ok") or not agent_id:
         error = str(built.get("error") or "no agent was built")[:500]
         request = store._update_growth(request.id, status="failed", outcome=error)
         store.append_journal({**base, "event": "growth_failed", "ok": False, "reason": error})
         await _report_event("resident.growth_failed", name, {"request_id": request.id, "reason": error})
-        return request
+        await _tell_graph(store, name)
+        return store.growth_request(request.id)
+    built_ts, agents = store._clock(), []
     try:
         result = await executor(request.goal)
-        reason, answer = judge(result), _answer_of(result)
+        reason, answer, agents = judge(result), _answer_of(result), _agents_of(result)
     except asyncio.CancelledError:
         raise
     except Exception as e:
@@ -520,6 +580,7 @@ async def grow(store: ResidentStore, request_id: str, by: str, builder: Builder,
     ok = not reason
     request = store._update_growth(
         request.id, status="built", agent_id=agent_id, retry_ok=ok,
+        built_ts=built_ts, retry_ts=store._clock(), retry_agents=agents,
         outcome="the goal passed after the build" if ok else f"the goal still fails: {reason}"[:500])
     store.append_journal({**base, "event": "growth_result", "ok": ok, "agent_id": agent_id,
                           "before": request.reason, "after": (reason or answer)[:ANSWER_IN_JOURNAL],
@@ -528,22 +589,24 @@ async def grow(store: ResidentStore, request_id: str, by: str, builder: Builder,
                         {"request_id": request.id, "agent_id": agent_id, "ok": ok, "reason": reason})
     if ok and any(g.id == request.goal_id for g in store.goals()):
         store.resume_goal(request.goal_id, by=request.decided_by)
+    await _tell_graph(store, name)
     await _flush()
-    return request
+    return store.growth_request(request.id)
 
 
 def growth_outcome(data: Any) -> Dict[str, Any]:
     """What the orchestrator's reply to a growth request means. Only a newly created agent counts as
     built — if an equivalent agent already exists, a new one would not change the answer."""
     if not isinstance(data, dict):
-        return {"ok": False, "agent_id": "", "promoted": False, "error": "unreadable reply"}
+        return {"ok": False, "agent_id": "", "promoted": False, "error": "unreadable reply", "reused": ""}
     agent_id = str(data.get("agent_id") or "")
     ok = bool(data.get("created")) and bool(agent_id)
     error = ""
     if not ok:
         error = (f"an equivalent agent already exists: {data['reused']}" if data.get("reused")
                  else str(data.get("error") or "no agent was created"))
-    return {"ok": ok, "agent_id": agent_id, "promoted": bool(data.get("promoted")), "error": error}
+    return {"ok": ok, "agent_id": agent_id, "promoted": bool(data.get("promoted")), "error": error,
+            "reused": "" if ok else str(data.get("reused") or "")}
 
 
 def orchestrator_builder(base_url: str = "http://localhost:8090", email: str = "",

@@ -411,11 +411,11 @@ def observe_process(process_fn: Callable) -> Callable:
     return _wrapped
 
 
-def _new_paths_mode() -> str:
-    """LOGOSAI_HARNESS_NEW_PATHS — 판정은 guardrails 한 곳. 못 읽으면 off(예전 동작)."""
+def _stream_mode() -> str:
+    """LOGOSAI_HARNESS_STREAM — 판정은 guardrails 한 곳. 못 읽으면 off(예전 동작)."""
     try:
-        from logosai.utils.guardrails import new_paths_mode
-        return new_paths_mode()
+        from logosai.utils.guardrails import stream_mode
+        return stream_mode()
     except Exception:  # noqa: BLE001
         return "off"
 
@@ -427,7 +427,8 @@ def observe_stream(stream_fn: Callable) -> Callable:
     `__init_subclass__` 가 process 만 감쌌기 때문이다. 스트림 안의 LLM 호출도
     예산 밖이었다.
 
-    새로 덮는 경로라 LOGOSAI_HARNESS_NEW_PATHS 를 따른다:
+    LOGOSAI_HARNESS_STREAM 을 따른다(없으면 observe. 없고 LOGOSAI_HARNESS_NEW_PATHS 를
+    명시했으면 그 값 — 하위 호환). 도구 경로의 기본값(enforce)과는 별개다:
       - off / 하네스 비활성 → 원본을 그대로 흘린다.
       - observe(기본) → 세고, 넘으면 `harness.would_block` 1회. 끊지 않는다.
       - enforce → 타임아웃·예산 초과에서 끊고 error 이벤트 하나로 끝낸다.
@@ -443,7 +444,7 @@ def observe_stream(stream_fn: Callable) -> Callable:
     async def _wrapped(self, query, context=None):
         import asyncio as _aio
         h_enabled, h_timeout = resolve_harness(self)
-        mode = _new_paths_mode()
+        mode = _stream_mode()
         if not h_enabled or mode == "off":
             async for item in stream_fn(self, query, context):
                 yield item

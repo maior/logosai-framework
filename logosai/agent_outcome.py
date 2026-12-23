@@ -36,7 +36,7 @@
 
 from typing import Any
 
-__all__ = ["failure_reason"]
+__all__ = ["failure_reason", "is_pending"]
 
 _MAX_REASON = 500
 
@@ -134,3 +134,12 @@ def failure_reason(obj: Any) -> str:
         return _clip(msg) or "response_type=ERROR (사유 미상)"
 
     return ""
+
+
+def is_pending(obj: Any) -> bool:
+    """사람의 승인을 기다리며 멈춘 실행인가.
+
+    `failure_reason` 은 이런 결과에 빈 문자열을 낸다 — 실패가 아니기 때문이다. 그렇다고 성공도
+    아니다: 답이 아직 없다. 성공으로 세면 안 되는 호출부는 이 함수를 함께 본다.
+    """
+    return _envelope_type(obj) == "pending"

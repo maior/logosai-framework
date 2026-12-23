@@ -19,7 +19,7 @@ from typing import Dict, Any, Optional, Union, List, Tuple, TYPE_CHECKING
 from .agent_types import AgentType, AgentResponse, AgentResponseType
 from .config import AgentConfig
 from loguru import logger
-from .mixins import ToolUseMixin, MemoryMixin, ReActMixin, PlanningMixin, MultiAgentMixin, HttpToolMixin, StandardExportMixin, PlaybookMixin
+from .mixins import ToolUseMixin, MemoryMixin, ReActMixin, PlanningMixin, MultiAgentMixin, HttpToolMixin, StandardExportMixin, PlaybookMixin, KnowledgeMixin
 
 if TYPE_CHECKING:
     from .collaboration import CollaborationService, CollaborationResult, AgentCapability
@@ -50,7 +50,7 @@ def _lazy_import_query_optimizer():
 # Logging setup
 logger = logging.getLogger(__name__)
 
-class LogosAIAgent(ToolUseMixin, MemoryMixin, ReActMixin, PlanningMixin, MultiAgentMixin, HttpToolMixin, StandardExportMixin, PlaybookMixin):
+class LogosAIAgent(ToolUseMixin, MemoryMixin, ReActMixin, PlanningMixin, MultiAgentMixin, HttpToolMixin, StandardExportMixin, PlaybookMixin, KnowledgeMixin):
     """LogosAI Agent Base Class - Conditional Agentic AI Support
 
     Agentic 기능은 Mixin으로 분리되어 있음:
@@ -60,6 +60,7 @@ class LogosAIAgent(ToolUseMixin, MemoryMixin, ReActMixin, PlanningMixin, MultiAg
       PlanningMixin — plan(), plan_stream()
       MultiAgentMixin — call_agent, delegate, spawn_agent
       PlaybookMixin — propose_playbook, playbook_context, playbook_view (approval is a person's, via the CLI)
+      KnowledgeMixin — use_knowledge (kb_search, kb_related, kb_source), knowledge_trace
     """
 
     def __init_subclass__(cls, **kwargs):

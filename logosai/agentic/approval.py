@@ -7,8 +7,8 @@ Usage:
     # In agent code:
     approved = await self.request_approval(
         action="send_email",
-        description="Send report to maiordba@gmail.com",
-        details={"to": "maiordba@gmail.com", "subject": "Report", "preview": "..."},
+        description="Send report to user@example.com",
+        details={"to": "user@example.com", "subject": "Report", "preview": "..."},
     )
     if approved:
         await self._send_email(...)

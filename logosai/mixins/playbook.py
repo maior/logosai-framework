@@ -12,6 +12,9 @@ from typing import Optional
 import os
 
 PLAYBOOK_TOOL = "playbook_view"
+MIN_JUDGED = 5          # judged runs before the graph's record of a playbook counts
+MIN_PASS_RATE = 0.5     # below this share of judged runs passing, the playbook is not offered
+GRAPH_TIMEOUT = 2.0     # seconds; a slow ontology must not hold a run up
 
 
 def playbook_mode() -> str:
@@ -65,7 +68,7 @@ class PlaybookMixin:
         from ..playbooks import enabled
         if not enabled():
             return None
-        approved = self._playbook_store().list(self.id, "approved")
+        approved = await self._without_failing(self._playbook_store().list(self.id, "approved"))
         if not approved:
             return None
         try:
@@ -74,6 +77,26 @@ class PlaybookMixin:
             return None
         name = str(answer).strip().strip("`'\" .").lower()
         return next((p for p in approved if p.name == name), None)
+
+    async def _without_failing(self, approved):
+        """``approved`` without the playbooks the experience graph says kept failing: at least
+        ``MIN_JUDGED`` judged runs and fewer than ``MIN_PASS_RATE`` of them passed. The graph can only
+        take one away. No address, or a graph that does not answer: the list comes back as it was."""
+        from .. import experience
+        if not approved or not experience.enabled():
+            return approved
+        try:
+            records = await experience.ExperienceGraph(timeout=GRAPH_TIMEOUT).nodes("Playbook")
+        except Exception:
+            return approved
+
+        def failing(p) -> bool:
+            r = records.get(experience.playbook_name(self.id, p.name)) or {}
+            try:
+                return int(r.get("judged") or 0) >= MIN_JUDGED and float(r.get("pass_rate") or 0) < MIN_PASS_RATE
+            except (TypeError, ValueError):
+                return False
+        return [p for p in approved if not failing(p)]
 
     def playbook_view(self, name: str) -> str:
         """Body of an approved playbook (counts as one use)."""
@@ -84,6 +107,11 @@ class PlaybookMixin:
         store.record_use(self.id, name)
         return body
 
-    def record_playbook_outcome(self, name: str, success: bool) -> Optional[object]:
-        """Tell the store whether a run that followed ``name`` worked. Repeated failures switch it off."""
+    def record_playbook_outcome(self, name: str, success: bool, run_id: Optional[str] = None) -> Optional[object]:
+        """Tell the store whether a run that followed ``name`` worked. Repeated failures switch it off.
+        With ``run_id`` (in the loop's answer) the verdict is also kept on that run, and goes to the
+        experience graph with it."""
+        if run_id:
+            from ..checkpoints import CheckpointStore
+            CheckpointStore().judge(run_id, success)
         return self._playbook_store().record_outcome(self.id, name, success)

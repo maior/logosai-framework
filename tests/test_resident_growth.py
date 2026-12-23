@@ -156,7 +156,8 @@ def test_an_approved_request_is_built_and_the_goal_is_run_again(tmp_path):
     req = store.growth()[0]
     build, retry = _builder({"ok": True, "agent_id": "forge_generated_new1"}), _answers(RIGHT)
     done = asyncio.run(grow(store, req.id, by="owner", builder=build, executor=retry))
-    assert build.calls == [(goal.text, req.reason)] and retry.calls == [goal.text]
+    [(asked, why)] = build.calls                       # the reason now carries the failed answers too
+    assert asked == goal.text and why.startswith(req.reason) and retry.calls == [goal.text]
     assert done.status == "built" and done.agent_id == "forge_generated_new1" and done.decided_by == "owner"
     assert done.retry_ok is True
     after = store.goal(goal.id)
@@ -192,7 +193,7 @@ def test_a_build_that_fails_is_recorded_and_nothing_is_rerun(tmp_path, built):
 
 def test_only_a_created_agent_counts_as_built():
     assert growth_outcome({"created": True, "agent_id": "a1", "promoted": True}) == \
-        {"ok": True, "agent_id": "a1", "promoted": True, "error": ""}
+        {"ok": True, "agent_id": "a1", "promoted": True, "error": "", "reused": ""}
     reused = growth_outcome({"created": False, "reused": "weather_agent"})
     assert reused["ok"] is False and "weather_agent" in reused["error"]
     assert growth_outcome({"created": False, "error": "forge_unavailable"})["error"] == "forge_unavailable"
@@ -285,3 +286,86 @@ def test_the_orchestrator_builder_sends_the_rejected_agents(monkeypatch):
     out = asyncio.run(orchestrator_builder("http://x", email="boss@corp.com")("q", "why", ["f2c"]))
     assert sent["body"] == {"query": "q", "reason": "why", "rejected_agents": ["f2c"]}
     assert out["ok"] is True and out["agent_id"] == "c2f_new"
+
+
+# ── the builder offers back an agent that already failed this goal ─────────────────────────────────
+# 2026-12-13: an approved request ended in "an equivalent agent already exists: llm_search_agent".
+# That agent had answered one of the three failed runs (so it was not in "took part in every run"),
+# and asked directly it could not do the task either.
+
+BY_SEARCH = {**WRONG, "agents": ["internet_agent"]}
+BY_BOTH = {**WRONG, "agents": ["internet_agent", "llm_search_agent"]}
+
+
+def _builder_seq(*results):
+    async def build(goal_text, reason, rejected_agents=()):
+        build.rejected.append(list(rejected_agents))
+        return results[min(len(build.rejected) - 1, len(results) - 1)]
+    build.rejected = []
+    return build
+
+
+def _offered(agent):
+    return growth_outcome({"created": False, "reused": agent})
+
+
+def test_the_outcome_names_the_agent_that_was_offered_back():
+    assert _offered("llm_search_agent")["reused"] == "llm_search_agent"
+    assert growth_outcome({"created": True, "agent_id": "a1"})["reused"] == ""
+
+
+def test_an_offered_agent_that_took_part_in_a_failed_run_is_set_aside_and_the_build_is_asked_again(tmp_path):
+    _, store, goal, _ = _paused_goal(tmp_path, BY_SEARCH, BY_BOTH, BY_SEARCH)
+    [req] = store.growth()
+    assert req.rejected_agents() == ["internet_agent"]                  # control: one run is not "every run"
+    build = _builder_seq(_offered("llm_search_agent"), {"ok": True, "agent_id": "pypi_agent"})
+    done = asyncio.run(grow(store, req.id, by="owner", builder=build, executor=_answers(RIGHT)))
+    assert build.rejected == [["internet_agent"], ["internet_agent", "llm_search_agent"]]
+    assert done.status == "built" and done.agent_id == "pypi_agent" and done.retry_ok is True
+    assert done.set_aside == ["llm_search_agent"]
+    [again] = [j for j in store.journal(20) if j.get("event") == "growth_set_aside"]
+    assert again["agent_id"] == "llm_search_agent" and again["by"] == "owner"
+
+
+def test_an_offered_agent_that_never_ran_this_goal_is_not_set_aside(tmp_path):
+    """It has not been shown to fail here; a new agent might really not be needed."""
+    _, store, _, _ = _paused_goal(tmp_path, BY_SEARCH)
+    [req] = store.growth()
+    build = _builder_seq(_offered("weather_agent"), {"ok": True, "agent_id": "never_reached"})
+    done = asyncio.run(grow(store, req.id, by="owner", builder=build, executor=_answers(RIGHT)))
+    assert len(build.rejected) == 1 and done.status == "failed" and done.set_aside == []
+    assert "weather_agent" in done.outcome
+
+
+def test_asking_again_stops_when_the_same_agent_is_offered_twice(tmp_path):
+    _, store, _, _ = _paused_goal(tmp_path, BY_BOTH)
+    [req] = store.growth()
+    build = _builder_seq(_offered("llm_search_agent"))                  # offered again even after being set aside
+    done = asyncio.run(grow(store, req.id, by="owner", builder=build, executor=_answers(RIGHT)))
+    assert done.status == "failed" and "llm_search_agent" in done.outcome
+    assert len(build.rejected) == 1                                     # it took part in every run: already rejected
+
+
+def test_asking_again_is_bounded_by_the_agents_that_failed(tmp_path):
+    _, store, _, _ = _paused_goal(tmp_path, BY_SEARCH, BY_BOTH, BY_SEARCH)
+    [req] = store.growth()
+    build = _builder_seq(_offered("llm_search_agent"), _offered("llm_search_agent"))
+    done = asyncio.run(grow(store, req.id, by="owner", builder=build, executor=_answers(RIGHT)))
+    assert len(build.rejected) == 2 and done.status == "failed" and done.set_aside == ["llm_search_agent"]
+
+
+def test_a_failed_run_from_an_earlier_request_for_the_same_goal_counts(tmp_path):
+    """The second request's own runs may not include the agent that the first request's runs did."""
+    r, store, goal, clock = _paused_goal(tmp_path, BY_BOTH, BY_BOTH, BY_BOTH, BY_SEARCH)
+    [first] = store.growth()
+    asyncio.run(grow(store, first.id, by="owner", builder=_builder_seq({"ok": False, "error": "forge down"}),
+                     executor=_answers(RIGHT)))
+    store.resume_goal(goal.id, by="owner")
+    for _ in range(3):
+        asyncio.run(r.tick())
+        clock.t += 3600
+    second = [q for q in store.growth() if q.status == "proposed"][0]
+    assert second.failed_here() == ["internet_agent"]                   # control: its own runs do not name it
+    build = _builder_seq(_offered("llm_search_agent"), {"ok": True, "agent_id": "pypi_agent"})
+    done = asyncio.run(grow(store, second.id, by="owner", builder=build, executor=_answers(RIGHT)))
+    assert done.status == "built" and done.set_aside == ["llm_search_agent"]

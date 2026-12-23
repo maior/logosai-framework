@@ -41,8 +41,8 @@ async def main():
         interaction = InteractionRequest(
             type=InteractionType.APPROVAL,
             action="send_email",
-            description="Send daily report to maiordba@gmail.com",
-            details={"to": "maiordba@gmail.com", "subject": "Daily Report"},
+            description="Send daily report to user@example.com",
+            details={"to": "user@example.com", "subject": "Daily Report"},
             timeout_seconds=10,
             agent_id="email_agent",
         )

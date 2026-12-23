@@ -100,6 +100,7 @@ class AgentResponseType(str, Enum):
     TEXT = "TEXT"
     HTML = "HTML"
     JSON = "JSON"
+    PENDING = "PENDING"   # 사람의 승인을 기다리며 멈춘 실행 — 성공도 실패도 아니다
 
     @classmethod
     def from_string(cls, value: str) -> 'AgentResponseType':

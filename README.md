@@ -329,6 +329,43 @@ async for chunk in agent.ask_llm_stream("Tell me about AI"):
     print(chunk, end="")
 ```
 
+### Resume and tool approval — a run that can stop and carry on
+
+Give `run_with_tools` a `run_id` and the run is saved after every tool call. If the process dies,
+`resume(run_id)` carries on from the saved history: a tool that already answered is not called again.
+
+```python
+agent.register_tool("send_refund", "Refund an order", send_refund,
+                    parameters={"order_id": {"type": "string", "description": "order number"}},
+                    requires_approval=True)          # cannot be undone, so a person decides
+
+r = await agent.run_with_tools("refund order A-17", tools=agent._tools,
+                               tool_executors=agent._tool_executors, run_id="order-A-17")
+r.type                    # PENDING: neither success nor failure
+r.content["pending"]      # {"tool": "send_refund", "args": {...}, "expires_at": ..., "interrupted": False}
+```
+
+```bash
+logosai runs list                                   # what is waiting
+logosai runs show order-A-17                        # the history and the call it waits on
+logosai runs approve order-A-17 --by kim            # or: reject ... --reason "wrong recipient"
+```
+
+```python
+r = await agent.resume("order-A-17")                # runs the approved call, then finishes the loop
+```
+
+- **Approval is per call and by name.** It covers the one waiting call, the approver's name is required,
+  and the decision is kept on the run. A rejected or expired run ends as an error.
+- **A tool that was running when the process died is not run again by itself.** Whether it took effect
+  is unknown, so the run waits for a person, the same way as an approval (`interrupted: True`).
+- **A waiting approval expires** after 24 hours (`LOGOSAI_APPROVAL_TTL`, seconds). Finished runs are
+  kept 7 days (`LOGOSAI_CHECKPOINT_KEEP_DAYS`).
+- **Where it is stored:** `~/.logosai/checkpoints/runs.db` (`LOGOSAI_CHECKPOINTS_DIR` moves it), readable
+  by its owner only because it holds prompts and tool results.
+- Without a `run_id` and without an approval tool, nothing is written.
+- Not covered: `react()` has no checkpoints, and there is no web screen for approvals — the command line only.
+
 ### Resident — one agent that stays
 
 `logosai resident` keeps standing goals, runs each when it is due through an orchestrator, and

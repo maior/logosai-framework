@@ -148,9 +148,12 @@ class HarnessBudgetExceeded(Exception):
 
 # ── 신규 경로(tools · stream) 커버 — LOGOSAI_HARNESS_NEW_PATHS ──
 # 실측: 상한 3 에 `invoke_with_tools` 10회가 전부 돌았다. 도구 경로는 예산을
-# 아예 지나지 않았다. 그렇다고 바로 막으면 지금 도는 도구 루프가 그날부터 잘린다.
-# 그래서 기본은 observe — **따로** 세고, 막았을 자리에서 이벤트만 낸다.
-# 메시지 경로의 카운터를 건드리지 않으므로 기존 차단 시점은 한 호출도 안 움직인다.
+# 아예 지나지 않았다. 처음에는 observe(따로 세고, 막았을 자리에서 이벤트만)를 기본으로
+# 두고 지켜봤다. 2026-12-11 부터 기본은 enforce — 값이 없으면 도구 경로 호출도
+# 메시지 경로와 같은 실행 예산(기본 25회 · 20만 토큰)에 합쳐 세고 넘으면 끊는다.
+# 세기만 하는 동안에는 도구 루프의 폭주가 이벤트로만 남고 비용은 그대로 나갔다.
+# 예전처럼 두려면 observe(세기만) 나 off(건드리지 않음)를 명시한다.
+# 스트림은 따로다 — 아래 stream_mode().
 #
 # 이 상태가 dict(가변)인 이유: mixins/tool_use.py·react.py 는
 # `asyncio.wait_for(llm.invoke_with_tools(...))` 로 부른다. 자식 태스크는 ContextVar
@@ -162,22 +165,59 @@ _NEW_PATH_MODES = ("observe", "enforce", "off")
 
 
 def new_paths_mode() -> str:
-    """신규 경로 모드. 모르는 값은 observe — 오타가 차단을 켜면 안 된다."""
+    """도구 경로 모드. 값이 없으면 enforce. 모르는 값(오타)은 observe —
+    끄려고 쓴 값의 오타가 차단으로 읽히면 안 된다."""
     import os
-    m = os.getenv("LOGOSAI_HARNESS_NEW_PATHS", "observe").strip().lower()
+    m = os.getenv("LOGOSAI_HARNESS_NEW_PATHS", "enforce").strip().lower()
     return m if m in _NEW_PATH_MODES else "observe"
+
+
+def stream_mode() -> str:
+    """스트림(process_stream) 모드 — LOGOSAI_HARNESS_STREAM. 기본 observe.
+
+    운영 트래픽이 스트리밍이라 도구 경로와 기본값을 갈랐다: 스트림은 세고
+    would_block 만 낸다. 끊으려면 enforce 를 명시한다.
+    하위 호환: 이 값이 없고 LOGOSAI_HARNESS_NEW_PATHS 를 **명시**했으면 그 값을
+    따른다(둘이 한 변수였던 때의 설정이 그대로 먹는다). 모르는 값은 observe.
+    """
+    import os
+    raw = os.getenv("LOGOSAI_HARNESS_STREAM")
+    if raw is None or not raw.strip():
+        if os.getenv("LOGOSAI_HARNESS_NEW_PATHS") is None:
+            return "observe"
+        return new_paths_mode()
+    m = raw.strip().lower()
+    return m if m in _NEW_PATH_MODES else "observe"
+
+
+def tools_mode() -> str:
+    """지금 실행에서 도구 경로가 실제로 따를 모드.
+
+    스트림이 observe 로 연 예산 안에서는 도구 경로도 observe 다 — 도구 경로의
+    기본값(enforce)이 기본 설정의 스트림을 끊거나 전역 레이트리밋에 세우면 안 된다.
+    off 는 어디서나 off.
+    """
+    mode = new_paths_mode()
+    if mode == "enforce":
+        st = _exec_state.get()
+        if st is not None and st.get("observe_only"):
+            return "observe"
+    return mode
 
 
 # ── 자식 태스크 커버 — LOGOSAI_HARNESS_CHILD_TASKS ──
 # 실측: 상한 3 에 `asyncio.wait_for(one(), 5)` 10회 · `gather` 10개가 **기존 경로**
 # 에서 전부 돌았다. 호출·토큰 계수가 ContextVar 정수라, 자식 태스크는 사본을 올리고
 # 부모는 영영 모른다. mixins/react.py 가 정확히 이 모양으로 LLM 을 부른다.
-# 기본은 observe — 공유 dict 에 쌓고, 막았을 자리에서 이벤트만 낸다. 지금 도는
-# 병렬 호출이 이 변경 때문에 그날부터 잘리면 안 된다.
+# 2026-12-11 부터 기본은 enforce — 자식 태스크의 호출도 소유 태스크와 **같은**
+# 실행 예산에 합쳐 센다. 병렬 호출을 막는 것이 아니다: wait_for · gather 는 그대로
+# 돌고, 합계가 상한을 넘은 뒤의 호출만 끊긴다. observe 는 공유 dict 에 쌓고 이벤트만,
+# off 는 예전 그대로(자식분을 세지 않는다).
+# 스트림이 observe 로 연 예산 안에서는 이 값과 무관하게 세기만 한다.
 def child_tasks_mode() -> str:
-    """자식 태스크 모드. 모르는 값은 observe — 오타가 차단을 켜면 안 된다."""
+    """자식 태스크 모드. 값이 없으면 enforce. 모르는 값(오타)은 observe."""
     import os
-    m = os.getenv("LOGOSAI_HARNESS_CHILD_TASKS", "observe").strip().lower()
+    m = os.getenv("LOGOSAI_HARNESS_CHILD_TASKS", "enforce").strip().lower()
     return m if m in _NEW_PATH_MODES else "observe"
 
 
@@ -385,7 +425,7 @@ def precheck_llm_call(path: str = "messages") -> None:
     """각 LLM 호출 '전' 호출. 예산 미활성이면 no-op.
 
     누적 토큰이 상한 이상이면 즉시 차단. 아니면 호출 카운트 +1 후 상한 초과 시 차단.
-    path="tools" 는 LOGOSAI_HARNESS_NEW_PATHS 를 따른다(기본 observe = 세기만).
+    path="tools" 는 LOGOSAI_HARNESS_NEW_PATHS 를 따른다(기본 enforce = 같은 예산으로 막는다).
     """
     mc = _exec_max_calls.get()
     mt = _exec_max_tokens.get()

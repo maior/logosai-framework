@@ -19,7 +19,7 @@
 
 ## 테스트 2: 이메일 전송 승인
 
-1. "maiordba@gmail.com에게 주간 보고서 이메일 보내줘" 입력
+1. "user@example.com에게 주간 보고서 이메일 보내줘" 입력
 2. **기대**: ApprovalDialog — to, subject, preview 표시
 3. Approve → 이메일 전송
 4. 타임아웃(30초) 무응답 → 자동 취소

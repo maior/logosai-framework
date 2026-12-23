@@ -111,6 +111,20 @@ directly should report the call with `report_planner_usage` so its cost is count
 `orchestrator_executor` passes the run's trace in the request context so the orchestration appears
 under that span.
 
+### Resume and tool approval (checkpointed tool loop)
+
+`run_with_tools(..., run_id="x")` saves the run after every tool call; `await agent.resume("x")` carries
+on after a crash without calling an answered tool again. `register_tool(..., requires_approval=True)`
+makes the loop stop before that tool: the response type is `PENDING` (not success, not failure) with
+`content["run_id"]` and `content["pending"] = {tool, args, expires_at, interrupted}`. A person decides
+with `logosai runs approve <run_id> --by <name>` or `logosai runs reject <run_id> --by <name> --reason …`
+(`logosai runs list|show` to look); then call `resume(run_id)`. Approval covers one call. A tool that
+was running when the process died is not re-run by itself — the run waits for a person
+(`interrupted: True`). Approvals expire after `LOGOSAI_APPROVAL_TTL` seconds (default 86400); finished
+runs are kept `LOGOSAI_CHECKPOINT_KEEP_DAYS` days (default 7). Store: `~/.logosai/checkpoints/runs.db`
+(`LOGOSAI_CHECKPOINTS_DIR`). Treat `PENDING` as "not done yet", never as an answer. `react()` is not
+checkpointed.
+
 ### Playbooks (procedure notes, human-approved)
 
 `agent.propose_playbook(name, description, body, evidence)` stores a procedure as `proposed`.

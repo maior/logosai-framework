@@ -21,3 +21,13 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if item.get_closest_marker("live") is not None:
             item.add_marker(skip_live)
+
+
+@pytest.fixture(autouse=True)
+def _no_experience_server(monkeypatch):
+    """Tests never write runs to a real ontology server.
+
+    With ``LOGOSAI_EXPERIENCE_URL`` set in the shell, every tool-loop test would send its run there.
+    A test that wants the path on sets the address itself and replaces the transport.
+    """
+    monkeypatch.delenv("LOGOSAI_EXPERIENCE_URL", raising=False)

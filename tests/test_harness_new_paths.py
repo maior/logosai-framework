@@ -45,7 +45,8 @@ class _FakeLimiter:
 @pytest.fixture
 def env(monkeypatch):
     """가짜 제공자 + 이벤트 수집 + 전역 가드레일 격리."""
-    for k in ("LOGOSAI_HARNESS_NEW_PATHS", "LOGOSAI_HARNESS", "LOGOSAI_HARNESS_MAX_TOKENS"):
+    for k in ("LOGOSAI_HARNESS_NEW_PATHS", "LOGOSAI_HARNESS_STREAM", "LOGOSAI_HARNESS",
+              "LOGOSAI_HARNESS_MAX_TOKENS"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("LOGOSAI_HARNESS_MAX_CALLS", "3")
     monkeypatch.setenv("LOGOSAI_HARNESS_TIMEOUT", "30")
@@ -103,9 +104,10 @@ def _tool_loop_agent(n, seen, wrap_wait_for=False):
     return ToolLoop(_cfg("toolloop"))
 
 
-# ── tools: observe (기본) ────────────────────────────────────────────────
+# ── tools: observe (명시 — 2026-12-11 부터 기본은 enforce) ───────────────
 
-async def test_observe_default_tool_calls_run_and_would_block_once(env):
+async def test_observe_tool_calls_run_and_would_block_once(env, monkeypatch):
+    monkeypatch.setenv("LOGOSAI_HARNESS_NEW_PATHS", "observe")
     seen = {}
     r = await _tool_loop_agent(10, seen).process("q")
     assert r == "done"                       # 막히지 않았다
@@ -123,8 +125,9 @@ async def test_observe_default_tool_calls_run_and_would_block_once(env):
     assert env.limiter.acquired == 0
 
 
-async def test_observe_survives_wait_for_wrapped_calls(env):
+async def test_observe_survives_wait_for_wrapped_calls(env, monkeypatch):
     """자식 태스크는 ContextVar 사본을 받는다 — 거기서도 누적돼야 관측이 된다."""
+    monkeypatch.setenv("LOGOSAI_HARNESS_NEW_PATHS", "observe")
     seen = {}
     await _tool_loop_agent(6, seen, wrap_wait_for=True).process("q")
     assert env.tools == 6
@@ -158,8 +161,9 @@ async def test_messages_cap_trips_at_same_call_number(env, monkeypatch, mode, to
     assert len(_kinds(env, "budget_exceeded")) == 1
 
 
-async def test_observe_notices_combined_overrun_on_messages_call(env):
+async def test_observe_notices_combined_overrun_on_messages_call(env, monkeypatch):
     """도구 2 + 메시지 2 (상한 3): enforce 였다면 4번째에서 막혔다 → 관측돼야 한다."""
+    monkeypatch.setenv("LOGOSAI_HARNESS_NEW_PATHS", "observe")
     seen = {}
 
     class Mixed(LogosAIAgent):
@@ -283,6 +287,7 @@ async def test_off_tool_path_not_counted_at_all(env, monkeypatch):
 # ── tools: 토큰 상한 ─────────────────────────────────────────────────────
 
 async def test_observe_token_cap_would_block(env, monkeypatch):
+    monkeypatch.setenv("LOGOSAI_HARNESS_NEW_PATHS", "observe")
     monkeypatch.setenv("LOGOSAI_HARNESS_MAX_CALLS", "0")       # 호출 상한 없음
     monkeypatch.setenv("LOGOSAI_HARNESS_MAX_TOKENS", "1000")
     env.tokens = (400, 200)
@@ -332,6 +337,7 @@ async def test_guardrails_does_not_import_observability_at_import_time():
 async def test_would_block_emit_failure_never_raises(env, monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("pulse down")
+    monkeypatch.setenv("LOGOSAI_HARNESS_NEW_PATHS", "observe")
     monkeypatch.setattr(obs, "emit_harness_block", boom)
     seen = {}
     assert await _tool_loop_agent(5, seen).process("q") == "done"

@@ -128,7 +128,7 @@ TEST_CASES = [
     {
         "id": "E2",
         "level": "엣지",
-        "query": "OARS 문서 찾아서 maiordba@gmail.com으로 보내줘",
+        "query": "OARS 문서 찾아서 user@example.com으로 보내줘",
         "expect_min_goals": 2,
         "expect_max_goals": 4,
         "should_have_deps": True,

@@ -1072,13 +1072,14 @@ class LLMClient:
 
         하네스 신규 경로(2026-11-10): 이 경로는 제공자를 직접 불러 예산·레이트리밋·
         메트릭을 전부 건너뛰었다(실측: 상한 3 에 10회가 다 돌았다).
-        LOGOSAI_HARNESS_NEW_PATHS 로 다스린다 — observe(기본)는 세기만, enforce 는
-        invoke_messages 와 같은 가드레일을 지나고, off 는 예전 그대로다.
+        LOGOSAI_HARNESS_NEW_PATHS 로 다스린다 — enforce(기본)는 invoke_messages 와 같은
+        가드레일을 지나고, observe 는 세기만, off 는 예전 그대로다. 스트림이 observe 로
+        연 실행 안에서는 observe 로 읽힌다(guardrails.tools_mode).
         """
         import time as _time
         try:
             from . import guardrails as _gr
-            _mode = _gr.new_paths_mode()
+            _mode = _gr.tools_mode()
         except Exception:  # noqa: BLE001 — guardrails 없으면 예전 동작
             _gr, _mode = None, "off"
 
@@ -1409,14 +1410,31 @@ class LLMClient:
             )
 
         loop = asyncio.get_event_loop()
-        response = await loop.run_in_executor(None, sync_call)
+
+        def parts_of(resp):
+            candidates = getattr(resp, 'candidates', None)
+            content = getattr(candidates[0], 'content', None) if candidates else None
+            return list(getattr(content, 'parts', None) or [])
+
+        # Gemini sometimes ends a tool turn with nothing at all (finish STOP, parts None) — measured
+        # 1 of 6 on the call after a tool result. Ask once more; never pass an empty answer on.
+        for attempt in (1, 2):
+            response = await loop.run_in_executor(None, sync_call)
+            parts = parts_of(response)
+            if parts or getattr(response, 'text', None):
+                break
+            if attempt == 2:
+                raise RuntimeError(
+                    f"{self.model} returned an empty response twice "
+                    f"(finish_reason={finish_reason_of(response)})")
+            logger.warning(f"{self.model} returned an empty tool turn — asking once more")
 
         # Parse response — check for function calls
         tool_calls = []
         text_content = ""
 
-        if hasattr(response, 'candidates') and response.candidates:
-            for part in response.candidates[0].content.parts:
+        if parts:
+            for part in parts:
                 if hasattr(part, 'function_call') and part.function_call:
                     fc = part.function_call
                     tool_calls.append(ToolCall(
