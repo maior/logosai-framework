@@ -387,10 +387,8 @@ With a [logosai-ontology](https://github.com/maior/logosai-ontology) server runn
 search passages, list how an entity is related to others, and read a passage by its id.
 
 ```bash
-API=http://localhost:9274/api/v1/ontology            # once: create the namespace and a first node
+API=http://localhost:9274/api/v1/ontology            # once: create the namespace
 curl -H 'Content-Type: application/json' $API/admin/projects -d '{"name": "handbook"}'
-curl -H 'Content-Type: application/json' $API/graphs/handbook/nodes \
-  -d '{"node_type": "Material", "name": "Sulfide electrolyte"}'
 
 logosai kb add ./docs --namespace handbook          # .txt .md .csv .json; no model call
 logosai kb search "Why does sulfide need a dry room?" --namespace handbook
@@ -406,7 +404,7 @@ r = await agent.run_with_tools("Why does sulfide need a dry room?", tools=agent.
 agent.knowledge_trace()["passages"]                 # which passages the model was given
 ```
 
-- **The namespace needs at least one node.** With passages only, search reports it as unknown (logosai-ontology 2.0.4).
+- **Documents are enough.** Search works on passages before any graph exists (logosai-ontology 2.0.5 or later).
 - **A failed lookup is not an empty result.** If the server is down or the namespace is unknown, the agent is told so.
 - `knowledge_instruction` asks the model to answer only from the passages and to cite them. It is an instruction, not a guarantee.
 
