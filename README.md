@@ -56,6 +56,19 @@ down run in the authors' reference deployment (an ACP server with about 90 regis
 not published. This repository ships the framework, the server (`SimpleACPServer`) and two sample agents; the
 sections below that describe those agents are marked.
 
+## Which framework fits
+
+LogosAI is a small beta project with one maintainer. For many jobs another framework is the better choice.
+
+| If you need | Look at | Why |
+|---|---|---|
+| To draw the workflow yourself and save, replay or fork it at each step | [LangGraph](https://github.com/langchain-ai/langgraph) | Low-level graph runtime with [checkpoints](https://docs.langchain.com/oss/python/langgraph/persistence), [interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts) and [time travel](https://docs.langchain.com/oss/python/langgraph/use-time-travel) |
+| Typed inputs and outputs, and evaluation next to the agent code | [Pydantic AI](https://github.com/pydantic/pydantic-ai) | Typed tools, dependencies and outputs; [Pydantic Evals](https://pydantic.dev/docs/ai/evals/evals/); durable execution on external engines |
+| An LLM to plan over a set of agents you registered, with the plan checked before it runs | **LogosAI** | `logosai.orchestration` plans, validates (agents exist, dependencies, cycles) and then runs in sequence or in parallel |
+| A tool loop that waits for a named person and then carries on, stored in one local file | **LogosAI**, or either of the above | `run_id`, `requires_approval` and `logosai runs approve`. LogosAI saves tool loops only, not whole multi-agent workflows |
+
+Checked against each project's public documentation on 2026-12-23. If something is out of date, please open an issue.
+
 ## Quick Start
 
 ### 1. One-Line LLM Call
