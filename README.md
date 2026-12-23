@@ -5,9 +5,10 @@
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![GitHub](https://img.shields.io/badge/GitHub-logosai--framework-181717?logo=github)](https://github.com/maior/logosai-framework)
 
-**Build an AI agent in 4 lines. Orchestrate many. See every run.**
+**Check the plan, then run it. Ask a person before a tool does something you cannot undo.**
 
-LogosAI is a Python framework for building, orchestrating, and evolving AI agents. Create a single agent with minimal code, or build a multi-agent system where agents collaborate, debate, learn from each other, and improve themselves autonomously — with full observability via LogosPulse.
+LogosAI is a Python framework for AI agents. Write one agent in 4 lines, or register several and let an LLM plan which ones to use.
+Code checks that plan before anything runs, tools you mark wait for a named person, and a run with an ID can resume after a crash.
 
 ```bash
 pip install "logosai[llm]"        # framework + OpenAI, Anthropic and Gemini SDKs
@@ -23,12 +24,11 @@ Runnable scripts for everything below are in [`samples/`](samples/).
 ## Architecture
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/maior/logosai-framework/main/docs/architecture-overview.svg" alt="LogosAI System Architecture" width="100%"/>
+  <img src="https://raw.githubusercontent.com/maior/logosai-framework/main/docs/architecture.png" alt="An LLM plans, code checks the plan, and agents run only if it passes. Inside an agent, a marked tool waits for a named person and the run resumes from the saved step." width="720"/>
 </p>
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/maior/logosai-framework/main/docs/self-evolution-flow.svg" alt="Self-Evolution Flow" width="100%"/>
-</p>
+- **Plan, check, run** is [`logosai.orchestration`](#multi-agent-orchestration). A plan that names a missing agent, has a circular dependency or an input that does not resolve is refused, and no agent starts.
+- **Approval and resume** belong to an agent's tool loop: see [Resume and tool approval](#resume-and-tool-approval--a-run-that-can-stop-and-carry-on). A whole multi-agent plan is not checkpointed yet.
 
 ## What is in this package
 
@@ -40,6 +40,8 @@ The last column says what we know from running it against real models, including
 | **Agent creation** | `@agent` decorator (4 lines), `SimpleAgent`, `LogosAIAgent` | Stable |
 | **LLM client** | One client for OpenAI, Anthropic, Gemini, Ollama and OpenAI-compatible servers; streaming; structured output | Adapts to a provider's rejected request parameter and remembers it. A model that refuses tools on chat.completions is asked through the Responses API (OpenAI only) |
 | **Tool use** | `register_tool()`, `run_with_tools()` | A loop that ends with no answer is an error, not a success. Small models still skip tools sometimes |
+| **Resume and approval** | `run_id`, `resume()`, `requires_approval`, `logosai runs` | Tool loops only: not `react()`, not a whole multi-agent plan. Approval is on the command line, no web screen |
+| **Knowledge** | `KnowledgeBase`, `use_knowledge()`, `logosai kb` — search, relations and source lookup as agent tools | Needs a running [logosai-ontology](https://github.com/maior/logosai-ontology) server |
 | **ReAct** | `react()` — think, act, observe | On gemini-2.5-flash-lite: lookups answered correctly in 8 of 10 runs (small sample) |
 | **Memory** | `memorize()`, `recall()` — PostgreSQL with an in-memory fallback; SQLite store for personal mode; embedding search | Embedding search needs an embedding provider |
 | **Planning** | `plan()`, `plan_stream()` — goal decomposition | — |
@@ -379,6 +381,35 @@ r = await agent.resume("order-A-17")                # runs the approved call, th
 - Without a `run_id` and without an approval tool, nothing is written.
 - Not covered: `react()` has no checkpoints, and there is no web screen for approvals — the command line only.
 
+### Knowledge — answers from your documents
+
+With a [logosai-ontology](https://github.com/maior/logosai-ontology) server running, an agent gets three tools:
+search passages, list how an entity is related to others, and read a passage by its id.
+
+```bash
+API=http://localhost:9274/api/v1/ontology            # once: create the namespace and a first node
+curl -H 'Content-Type: application/json' $API/admin/projects -d '{"name": "handbook"}'
+curl -H 'Content-Type: application/json' $API/graphs/handbook/nodes \
+  -d '{"node_type": "Material", "name": "Sulfide electrolyte"}'
+
+logosai kb add ./docs --namespace handbook          # .txt .md .csv .json; no model call
+logosai kb search "Why does sulfide need a dry room?" --namespace handbook
+```
+
+```python
+from logosai.knowledge import KnowledgeBase
+
+agent.use_knowledge(KnowledgeBase("handbook"))      # LOGOSAI_KB_URL, default http://localhost:9274
+r = await agent.run_with_tools("Why does sulfide need a dry room?", tools=agent._tools,
+                               tool_executors=agent._tool_executors,
+                               system_prompt=agent.knowledge_instruction)
+agent.knowledge_trace()["passages"]                 # which passages the model was given
+```
+
+- **The namespace needs at least one node.** With passages only, search reports it as unknown (logosai-ontology 2.0.4).
+- **A failed lookup is not an empty result.** If the server is down or the namespace is unknown, the agent is told so.
+- `knowledge_instruction` asks the model to answer only from the passages and to cite them. It is an instruction, not a guarantee.
+
 ### Resident — one agent that stays
 
 `logosai resident` keeps standing goals, runs each when it is due through an orchestrator, and
@@ -496,6 +527,12 @@ await pulse.send_span(trace_id=trace_id, parent_id=parent_id, name="tool.search"
 **Dashboard** (port 8096): Execution history · LLM cost tracking · Span tree visualization · User feedback (👍/👎) · Adaptive learning loop
 
 ### Self-Evolution
+
+Off by default. Automatic repair and deploy need an agent runtime and FORGE.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/maior/logosai-framework/main/docs/self-evolution-flow.svg" alt="Self-Evolution Flow" width="100%"/>
+</p>
 
 ```python
 from logosai.evolution import EvolutionSystem, EvolutionConfig
