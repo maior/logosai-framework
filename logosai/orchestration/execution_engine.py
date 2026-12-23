@@ -157,7 +157,10 @@ class ExecutionEngine:
             successful_agents = sum(
                 len(sr.get_successful_results()) for sr in all_stage_results
             )
-            failed_agents = total_agents - successful_agents
+            # 실행되기 전에 무너진 단계는 결과가 비어 있다 — 그 에이전트들을 실패로 센다
+            never_ran = sum(len(stage.agents) for stage, sr in zip(plan.stages, all_stage_results)
+                            if not sr.success and not sr.results)
+            failed_agents = total_agents - successful_agents + never_ran
 
             # Build final output
             final_output = self._build_final_output(
@@ -170,9 +173,9 @@ class ExecutionEngine:
                 1 for sr in all_stage_results for r in sr.results
                 if self._counts_for_outcome(r)
             )
-            success = (total_agents - outcome_ok) == 0 or (
+            success = not never_ran and ((total_agents - outcome_ok) == 0 or (
                 outcome_ok > 0 and final_output is not None
-            )
+            ))
 
             result = WorkflowResult(
                 success=success,
@@ -438,7 +441,7 @@ class ExecutionEngine:
                     input_data = await self.transformer.transform(
                         source_agent=source_agent,
                         target_agent=agent_id,
-                        data=previous_output,
+                        data=self._as_plain(previous_output),
                     )
                     break
 
@@ -643,6 +646,24 @@ class ExecutionEngine:
         cleaned = _html_mod.unescape(cleaned)
         lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.splitlines()]
         return "\n".join(ln for ln in lines if ln)
+
+    @classmethod
+    def _as_plain(cls, data: Any) -> Any:
+        """AgentResponse 등 객체를 실행기가 dict 로 돌려준 모양으로 바꾼다 (목록은 항목마다).
+
+        변환기는 dict·list·str 만 안다. 병렬 단계의 결과 목록에 객체가 섞이면 JSON 으로
+        쓰다가 예외가 나 다음 단계가 통째로 사라졌다. dict·str 은 그대로 둔다.
+        """
+        if isinstance(data, list):
+            return [cls._as_plain(item) for item in data]
+        if isinstance(data, dict) or not callable(getattr(data, "to_dict", None)):
+            return data
+        failure = cls._failure_of(data)
+        if failure:
+            return {"success": False, "error": failure}
+        plain = data.to_dict()
+        return {"success": True, "result": plain.get("content", plain)
+                if isinstance(plain, dict) else plain}
 
     def _extract_core_result(self, data: Any, depth: int = 0) -> str:
         """

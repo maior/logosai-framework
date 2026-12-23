@@ -89,3 +89,76 @@ async def test_empty_agent_response_does_not_leak_an_empty_shell():
     """내용 없는 성공 응답이 "{}" 같은 빈 껍데기 문자열로 새지 않는다."""
     query = await _second_query(AgentResponse.success(content={}))
     assert "{}" not in query
+
+
+# ── 병렬 단계의 결과를 한 에이전트가 이어받는다 (2026-12-23) ───────────────────
+# 계획이 `stage_1.<에이전트>` 로 입력을 가리키면 변환기가 병렬 결과 목록을 JSON 으로 쓰는데,
+# AgentResponse 가 섞이면 거기서 예외가 나 단계가 통째로 사라졌고 결말은 success=True 였다.
+
+def _fan_in_registry():
+    reg = AgentRegistry()
+    for aid in ("a_agent", "b_agent", "join_agent"):
+        reg.register_agent(AgentRegistryEntry(
+            agent_id=aid, name=aid, description=aid, capabilities=[], tags=[],
+            schema=AgentSchema(input_type="query", output_type="text")))
+    return reg
+
+
+async def _fan_in(results, registry=None):
+    plan = json.dumps({"workflow_strategy": "hybrid", "stages": [
+        {"stage_id": 1, "execution_type": "parallel", "agents": [
+            {"agent_id": "a_agent", "sub_query": "a", "input_from": None},
+            {"agent_id": "b_agent", "sub_query": "b", "input_from": None}]},
+        {"stage_id": 2, "execution_type": "sequential", "agents": [
+            {"agent_id": "join_agent", "sub_query": "합쳐라",
+             "input_from": ["stage_1.a_agent", "stage_1.b_agent"]}]}]})
+
+    async def llm(prompt):
+        if "두 가지만 판정하라" in prompt:
+            return '{"unnecessary_agents": [], "broken_chain": false, "reason": "ok"}'
+        return plan
+    seen = {}
+
+    async def executor(agent_id, query, context):
+        if agent_id == "join_agent":
+            seen["query"] = query
+            return AgentResponse.success(content={"answer": "합침"})
+        return results[agent_id]
+
+    outcome = await WorkflowOrchestrator(agent_executor=executor, registry=registry or _fan_in_registry(),
+                                         llm_invoke=llm).run("x")
+    return outcome, seen.get("query", "")
+
+
+@pytest.mark.parametrize("shape", ["dict", "AgentResponse"])
+async def test_parallel_results_all_reach_the_next_agent(shape):
+    def ok(text):
+        return ({"success": True, "result": {"answer": text}} if shape == "dict"
+                else AgentResponse.success(content={"answer": text}))
+    outcome, query = await _fan_in({"a_agent": ok("서울 21°C"), "b_agent": ok("부산 24°C")})
+    assert "21°C" in query and "24°C" in query
+    assert "object at 0x" not in query
+    assert outcome.success and outcome.successful_agents == 3
+
+
+@pytest.mark.parametrize("shape", ["dict", "AgentResponse"])
+async def test_a_returned_failure_next_to_a_success_still_reaches_the_next_agent(shape):
+    bad = ({"success": False, "error": "데이터 없음"} if shape == "dict"
+           else AgentResponse.error("데이터 없음"))
+    _, query = await _fan_in({"a_agent": AgentResponse.success(content={"answer": "서울 21°C"}),
+                              "b_agent": bad})
+    assert "21°C" in query and "데이터 없음" in query
+
+
+async def test_a_stage_that_never_ran_is_not_a_successful_workflow(monkeypatch):
+    """단계가 실행되기 전에 무너지면 결과가 하나도 안 남는다 — 앞 단계가 됐다고 성공이 아니다."""
+    from logosai.orchestration.data_transformer import DataTransformer
+
+    async def broken(self, **kwargs):
+        raise RuntimeError("cannot hand over")
+    monkeypatch.setattr(DataTransformer, "transform", broken)
+    ok = AgentResponse.success(content={"answer": "ok"})
+    outcome, query = await _fan_in({"a_agent": ok, "b_agent": ok})
+    assert query == ""                    # 대조군 — 이어받을 에이전트가 정말 안 돌았다
+    assert outcome.success is False
+    assert outcome.failed_agents == 1
