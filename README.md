@@ -60,7 +60,10 @@ sections below that describe those agents are marked.
 
 ## Which framework fits
 
-LogosAI is a small project with one maintainer. For many jobs another framework is the better choice.
+LogosAI covers the whole path of a multi-agent system: writing agents, planning and running them together, and approving
+what they do. Its companion projects add knowledge with sources ([logosai-ontology](https://github.com/maior/logosai-ontology)),
+run tracing ([LogosPulse](https://github.com/maior/logosai-pulse)), an API server ([logosai-api](https://github.com/maior/logosai-api))
+and a chat web app ([logosai-web](https://github.com/maior/logosai-web)). The table shows where it fits next to other frameworks.
 
 | If you need | Look at | Why |
 |---|---|---|
