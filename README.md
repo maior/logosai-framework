@@ -60,7 +60,7 @@ sections below that describe those agents are marked.
 
 ## Which framework fits
 
-LogosAI is a small beta project with one maintainer. For many jobs another framework is the better choice.
+LogosAI is a small project with one maintainer. For many jobs another framework is the better choice.
 
 | If you need | Look at | Why |
 |---|---|---|
