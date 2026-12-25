@@ -261,3 +261,41 @@ class HandoffEnvelope:
             if found is not None:
                 return found
         return default
+
+
+# ── building a hand-off (2026-12-24) ─────────────────────────────────────
+
+_SHORT = 80      # longer text is prose, and two pieces of prose always differ
+
+
+def _values(result: Any) -> Dict[str, Any]:
+    """The structured values of a result, without its envelope and its prose."""
+    payload = _structured_payload(result) or {}
+    if isinstance(payload.get("data"), dict):
+        return payload["data"]
+    return {k: v for k, v in payload.items() if k not in _ENVELOPE_KEYS and k not in _READABLE_KEYS
+            and k not in ("result", "content")}
+
+
+def build_handoff(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """What the next agent gets, whoever built it.
+
+    ``entries``: ``{"agent", "stage", "ok", "answer", "error", "result"}`` per earlier agent. Returns
+    ``results`` (the same, with ``data`` = structured values in place of ``result``), ``failed`` (names),
+    and ``differences`` — short values that agents gave differently under one name:
+    ``{"opinion": {"finance": "approve", "industry": "caution"}}``. It compares, it does not judge.
+    """
+    from .utils.safe_json import json_safe
+
+    results, seen = [], {}
+    for entry in entries:
+        data = _values(entry.get("result"))
+        results.append({**{k: v for k, v in entry.items() if k != "result"}, "data": data})
+        for key, value in data.items():
+            if isinstance(value, (int, float)) or (isinstance(value, str) and len(value) <= _SHORT):
+                seen.setdefault(key, {})[entry["agent"]] = value
+    return json_safe({
+        "results": results,
+        "failed": [r["agent"] for r in results if not r["ok"]],
+        "differences": {k: by for k, by in seen.items() if len(set(by.values())) > 1},
+    })

@@ -28,6 +28,8 @@ EXPECT = [
     "가짜 답변",                                   # 2. @agent 팩토리
     "True 2 0\n가짜 답변",                         # 3. run — 두 에이전트 성공 + 최종 답
     "workflow_complete",                          # 3. run_streaming
+    "가짜 답변\npassed: None unreadable verdict",               # 3. answer — 가짜 모델은 판정하지 못한다 → 통과가 아니다
+    "False 2 {}",                                 # 3. connect — 아무도 안 듣는 주소라 둘 다 실패로 보고된다
     "['search_agent', 'excel_agent']",            # 4. WorkflowEngine 복합 실행
     "가짜 답변",                                   # 5. LLMClient
 ]
@@ -81,7 +83,7 @@ def test_guide_has_the_expected_examples():
 
 @pytest.mark.parametrize("index", range(len(EXPECT)))
 def test_guide_example_runs(fake_llm, index):
-    code = _blocks(guide.text())[index]
+    code = _blocks(guide.text())[index].replace(":9701", ":9").replace(":9705", ":9")   # 켜 둔 서버를 부르지 않게
     out = _run(code)
     assert EXPECT[index] in out, f"예제 {index + 1} 출력에 {EXPECT[index]!r} 가 없다:\n{out}"
 

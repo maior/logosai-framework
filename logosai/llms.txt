@@ -11,6 +11,7 @@
 | Call an LLM once | `logosai.quick_llm` or `logosai.LLMClient` | 5 |
 | Write one agent | `@logosai.agent` (function) or `logosai.SimpleAgent` (class) | 2 |
 | Answer a user query with several agents (plan → validate → run) | `logosai.orchestration.WorkflowOrchestrator` | 3 |
+| Join agents built with other tools (A2A agents, MCP tools) with your own | `logosai.connect.Connections` | 3 |
 | Keep your own agent picker and only hand off compound queries | `logosai.workflow.WorkflowEngine` | 4 |
 | Host agents over HTTP (JSON-RPC + SSE) | `logosai.acp.SimpleACPServer` | README "Run a Multi-Agent Server" |
 
@@ -230,6 +231,32 @@ aggregation the planner picked, it is a list of `{"agent_id", "stage_id", "data"
 data, or the last stage's output. For the answer, read
 `result.stages[-1].results[-1].data`, which always has the same shape.
 
+**One answer to the question.** `run` returns what each agent returned. `answer` also puts one answer in
+`result.answer`, written from the results and checked against the question:
+
+```python
+import asyncio
+from logosai import AgentResponse
+from logosai.orchestration import AgentRegistry, AgentRegistryEntry, AgentSchema, WorkflowOrchestrator
+
+registry = AgentRegistry()
+registry.register_agent(AgentRegistryEntry(agent_id="echo_agent", name="echo", description="Repeats the text",
+                                           schema=AgentSchema("text", "text")))
+
+async def executor(agent_id, query, context):
+    return AgentResponse.success(content={"answer": f"echo: {query}"})
+
+async def main():
+    result = await WorkflowOrchestrator(agent_executor=executor, registry=registry).answer("hello")
+    print(result.answer.text)
+    print("passed:", result.answer.passed, result.answer.reason)
+
+asyncio.run(main())
+```
+
+`passed` is `False` when the answer misses the question, `None` when nobody could judge (the model failed, or
+the result is a page or a file). Neither is a pass. `answer` costs two more model calls than `run`.
+
 What the orchestrator does:
 - **Plan shape.** A plan is a list of stages. Agents inside a stage run in parallel; the stages run
   one after another. `create_plan_only(query)` returns the plan without running it.
@@ -240,15 +267,67 @@ What the orchestrator does:
   `capability_gap["detected"] == True` and no stages.
 - **Agent failure.** A failing agent, whether it raised or returned `AgentResponse.error`, is
   recorded in `result.failed_agents`. The next stages still run, and `result.success` can
-  still be `True`, so check `failed_agents` as well as `success`. A failure the agent
-  *returned* is passed on to the next stage as text, so that agent knows the data is missing
-  and doesn't invent it. A failure that *raised* is not passed on.
+  still be `True`, so check `failed_agents` as well as `success`. The next agents are told, so
+  they know the data is missing and don't invent it: a returned failure arrives as the previous
+  result, one that raised is listed in the query and in `context["previous_failures"]`.
+- **Waiting for approval.** If an agent stops for a person (a `requires_approval` tool), the
+  workflow stops there: `result.success` is `False` and `result.waiting` is `{run_id: agent_id}`.
+  Once decided, `await orchestrator.resume(result, {run_id: await agent.resume(run_id)})` runs only
+  what is left. Without a store (next point) `result` lives in memory only.
+- **Saved to disk.** With `store=WorkflowStore()` (engine or orchestrator) every result is saved when it
+  is there. A later process carries on by id: `WorkflowStore().list("waiting")` finds it,
+  `await engine.resume(workflow_id, {run_id: answer})` finishes it. The `context` is not saved; pass it
+  again. An agent that was running when the process died may have taken effect, so `resume` refuses
+  until you pass `rerun_interrupted=True`.
+- **Only what failed.** `await engine.resume(workflow_id_or_result, retry_failed=True)` calls the failed
+  agents and every agent that ran after them, not the others. One that changes something changes it again,
+  unless it asks for approval.
+- **Conditions.** `ExecutionStage(..., when={"differs": "opinion"})` runs the stage only if the agents gave
+  different values for `opinion`. Also `{"failed": "industry"}` (`"*"` = any),
+  `{"agent": "rules", "field": "ratio", "above": 70}` (or `below`, `is`), and `not`, `any`, `all`. A condition
+  that cannot be judged (missing value) fails the workflow; it does not count as "no". You write
+  conditions in your own plans; the built-in planner does not produce them. There are no loops.
 - **Executors may return `AgentResponse` or a dict.** The next stage gets the same handoff
   either way: the `answer` / `result` / `content` text, or the error message if there is no
   content.
+- **Text hand-off is short.** An executor function gets the previous stage as text cut at 2,000
+  characters; the full results are in `context["previous_results"]`. `Connections` (below) gets
+  every earlier result in full.
 - **Artifact check.** Set `LOGOSAI_ARTIFACT_GATE` to choose how the orchestrator checks that a
   requested file (e.g. "make an Excel file") will really be produced: `observe` (default, log
   only), `enforce` (reject the plan), `off`.
+
+### Agents built with other tools — `logosai.connect`
+
+```python
+import asyncio
+from logosai.connect import Connections
+from logosai.orchestration import AgentTask, ExecutionEngine, ExecutionPlan, ExecutionStage
+
+team = (Connections()
+        .a2a("finance", "http://localhost:9701", "Reviews the financial statements")
+        .mcp("collateral", "http://localhost:9705/mcp", "appraise", "Appraises the property",
+             args={"property_id": "F-1"}))        # or args=lambda task, handoff: {...}
+# .add("rules", my_agent) puts a LogosAI agent on the same team
+
+plan = ExecutionPlan(query="Review the loan", workflow_strategy="sequential", stages=[
+    ExecutionStage(1, "sequential", [AgentTask("collateral", "Appraise the property")]),
+    ExecutionStage(2, "sequential", [AgentTask("finance", "Review the finances", max_retries=0)])])
+
+async def main():
+    engine = ExecutionEngine(agent_executor=team, registry=team.registry())
+    result = await engine.execute(plan)
+    print(result.success, result.failed_agents, result.waiting)
+
+asyncio.run(main())
+```
+
+- To let an LLM make the plan: `WorkflowOrchestrator(agent_executor=team, registry=team.registry())`.
+- Each agent gets its own task and `handoff`: `results` (agent, ok, answer, data, error), `failed`, and
+  `differences` (values agents gave differently). Local agents read `context["handoff"]`; remote
+  ones get it in the message.
+- `Connections(align=fn)` renames fields and converts units (`dict -> dict`) before the next agent sees them.
+- A remote agent that cannot be reached is retried (`max_retries`, default 2). Use 0 when it must not run twice.
 
 ## 4. Hand-off from your own router — `logosai.workflow.WorkflowEngine`
 

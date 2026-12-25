@@ -46,7 +46,8 @@ The last column says what we know from running it against real models, including
 | **Memory** | `memorize()`, `recall()` — PostgreSQL with an in-memory fallback; SQLite store for personal mode; embedding search | Embedding search needs an embedding provider |
 | **Planning** | `plan()`, `plan_stream()` — goal decomposition | — |
 | **Multi-agent** | `call_agent()`, `delegate()`, `spawn_agent()`, debate, message bus | — |
-| **Orchestration** | `logosai.orchestration` — plan, validate, run (sequential, parallel, hybrid), streaming progress; a fit check for one-agent plans | The planner is an LLM: on our 35-scenario set it scores about 261 of 280, and unrelated prompt changes move which scenarios fail |
+| **Orchestration** | `logosai.orchestration` — plan, validate, run (sequential, parallel, hybrid), then one answer checked against the question; saved to disk, resumed after a restart, only failed agents called again; stages with conditions; streaming progress | The planner is an LLM: on our 35-scenario set it scores about 261 of 280, and unrelated prompt changes move which scenarios fail |
+| **Connect** | `logosai.connect` — put A2A agents, MCP tools and your own agents in one workflow; full results by agent name, failures and disagreements passed on, stop and resume for approval | Tested against agents built with LangGraph, Pydantic AI, OpenAI Agents SDK and an MCP server, with fixed answers instead of live models |
 | **Resident** | `logosai resident` — standing goals, schedule, journal, requests for new agents | A person adds or approves every goal and every new agent |
 | **Playbooks** | Procedures an agent proposes and a person approves | With one approved playbook, flash-lite followed it in 11 of 12 runs; not measured with many playbooks |
 | **Observability** | Trace spans, executions and LLM calls sent to [LogosPulse](https://github.com/maior/logosai-pulse) | Opt-in — nothing is sent until you enable it |
@@ -70,7 +71,7 @@ and a chat web app ([logosai-web](https://github.com/maior/logosai-web)). The ta
 | To draw the workflow yourself and save, replay or fork it at each step | [LangGraph](https://github.com/langchain-ai/langgraph) | Low-level graph runtime with [checkpoints](https://docs.langchain.com/oss/python/langgraph/persistence), [interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts) and [time travel](https://docs.langchain.com/oss/python/langgraph/use-time-travel) |
 | Typed inputs and outputs, and evaluation next to the agent code | [Pydantic AI](https://github.com/pydantic/pydantic-ai) | Typed tools, dependencies and outputs; [Pydantic Evals](https://pydantic.dev/docs/ai/evals/evals/); durable execution on external engines |
 | An LLM to plan over a set of agents you registered, with the plan checked before it runs | **LogosAI** | `logosai.orchestration` plans, validates (agents exist, dependencies, cycles) and then runs in sequence or in parallel |
-| A tool loop that waits for a named person and then carries on, stored in one local file | **LogosAI**, or either of the above | `run_id`, `requires_approval` and `logosai runs approve`. LogosAI saves tool loops only, not whole multi-agent workflows |
+| A tool loop that waits for a named person and then carries on, stored in one local file | **LogosAI**, or either of the above | `run_id`, `requires_approval` and `logosai runs approve`. LogosAI saves tool loops, and multi-agent workflows with `store=WorkflowStore()`; there is no replay or fork of past steps |
 
 Checked against each project's public documentation on 2026-12-23. If something is out of date, please open an issue.
 
@@ -150,7 +151,38 @@ curl localhost:9000/jsonrpc -H "Content-Type: application/json" \
 curl -N "localhost:9000/stream?query=3+5&agent_id=math_agent"
 ```
 
-### 5. Use Your Agents from Claude Code · Codex (MCP)
+### 5. Connect Agents You Already Have
+
+Agents built with LangGraph, Pydantic AI, the OpenAI Agents SDK or anything else that speaks
+[A2A](https://a2a-protocol.org), and tools on an MCP server, join by address. They stay as they are.
+
+```python
+import asyncio
+from logosai.connect import Connections
+from logosai.orchestration import WorkflowOrchestrator
+
+team = (Connections()
+        .a2a("finance", "http://localhost:9701", "Reviews the books")
+        .a2a("industry", "http://localhost:9702", "Reviews the market")
+        .mcp("collateral", "http://localhost:9705/mcp", "appraise", "Appraises the property",
+             args={"property_id": "F-1"})
+        .a2a("report", "http://localhost:9704", "Writes one report"))
+
+async def main():
+    app = WorkflowOrchestrator(agent_executor=team, registry=team.registry())
+    result = await app.answer("Can we approve this loan?")
+    print(result.answer.text, result.answer.passed)
+
+asyncio.run(main())
+```
+
+A model plans who works and in what order, and code checks the plan before anyone is called. Agents in
+the same stage start together. Each later agent gets the earlier results in full, with the values they
+disagree on and the agents that failed. `passed` is `True` only when the answer covers the question.
+
+The addresses are examples: start your own agents first. The planner needs a provider key.
+
+### 6. Use Your Agents from Claude Code · Codex (MCP)
 
 `logosai mcp` exposes any ACP server — `logosai serve` or a full ACP deployment — to MCP
 clients over stdio. The bridge speaks ACP (`list_agents` + `POST /stream`), so the server
@@ -186,7 +218,7 @@ Keep agents that touch files, mail or the desktop out of the allowlist unless yo
 let an external AI call them. Codex asks for approval on each MCP tool call; in
 non-interactive `codex exec` use `--approve-for-me`.
 
-### 6. LLM Client (Multi-Provider)
+### 7. LLM Client (Multi-Provider)
 
 ```python
 import asyncio
@@ -250,7 +282,7 @@ On Ubuntu, `python3 -m venv` needs the `python3-venv` package (`sudo apt install
 ### Multi-Agent Orchestration
 - **SimpleACPServer** — Host agents with JSON-RPC + SSE streaming
 - **Message Bus** — Pub/sub with topic routing and priorities
-- **Workflow Orchestrator** — `logosai.orchestration.WorkflowOrchestrator`: query → plan → validate → run (sequential, parallel, hybrid), with streaming progress
+- **Workflow Orchestrator** — `logosai.orchestration.WorkflowOrchestrator`: query → plan → validate → run (sequential, parallel, hybrid) → one answer checked against the query (`answer()`), with streaming progress
 - **Workflow Engine** — `logosai.workflow.WorkflowEngine`: hand compound queries off from your own agent router (`total_tasks == 0` = handle it yourself)
 - **Dynamic Routing** — Tag-based auto-discovery, no hardcoded routes
 - **Data Flow** — Previous agent results automatically injected into next agent's query

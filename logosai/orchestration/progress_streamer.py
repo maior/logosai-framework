@@ -370,10 +370,23 @@ class ProgressStreamer:
         self,
         success: bool = True,
         final_output: Any = None,
-        error: Optional[str] = None
+        error: Optional[str] = None,
+        waiting: Optional[Dict[str, str]] = None,
     ) -> None:
-        """Emit workflow completion event"""
+        """Emit workflow completion event
+
+        waiting: {run id: agent id} — the run stopped for a person's decision. The stream ends with a
+        WORKFLOW_COMPLETE event whose status is ``pending``; it is not an error.
+        """
         elapsed = self._calculate_elapsed_time()
+        if waiting:
+            message = f"Waiting for approval: {', '.join(waiting.values())}"
+            await self.emit(ProgressEvent(
+                type=ProgressEventType.WORKFLOW_COMPLETE, status=AgentStatus.PENDING, message=message,
+                message_ko=message, data={"final_output": final_output, "waiting": waiting},
+                progress_percent=self._calculate_overall_progress(), elapsed_time_ms=elapsed))
+            self._is_streaming = False
+            return
 
         event = ProgressEvent(
             type=ProgressEventType.WORKFLOW_COMPLETE if success else ProgressEventType.WORKFLOW_ERROR,
@@ -647,6 +660,7 @@ class ProgressStreamer:
         full_result: Optional[Any] = None,
         error: Optional[str] = None,
         error_event: Optional[bool] = None,
+        waiting: bool = False,
     ) -> None:
         """Emit agent completion event
 
@@ -657,12 +671,17 @@ class ProgressStreamer:
         """
         if error_event is None:
             error_event = not success
-        self._active_agents[agent_id] = AgentStatus.COMPLETED if success else AgentStatus.FAILED
+        status = AgentStatus.PENDING if waiting else AgentStatus.COMPLETED if success else AgentStatus.FAILED
+        self._active_agents[agent_id] = status
         self._completed_agents += 1
 
         agent_elapsed = 0.0
         if agent_id in self._agent_start_times:
             agent_elapsed = (time.time() - self._agent_start_times[agent_id]) * 1000
+
+        message = (f"Agent '{agent_id}' is waiting for approval" if waiting
+                   else f"Agent '{agent_id}' completed in {agent_elapsed:.0f}ms" if success
+                   else f"Agent '{agent_id}' failed: {error}")
 
         # Include both preview and full_result in data
         event_data = {
@@ -676,9 +695,9 @@ class ProgressStreamer:
             type=ProgressEventType.AGENT_ERROR if error_event else ProgressEventType.AGENT_COMPLETE,
             stage_id=stage_id,
             agent_id=agent_id,
-            status=AgentStatus.COMPLETED if success else AgentStatus.FAILED,
-            message=f"Agent '{agent_id}' completed in {agent_elapsed:.0f}ms" if success else f"Agent '{agent_id}' failed: {error}",
-            message_ko=f"Agent '{agent_id}' completed in {agent_elapsed:.0f}ms" if success else f"Agent '{agent_id}' failed: {error}",
+            status=status,
+            message=message,
+            message_ko=message,
             data=event_data,
             progress_percent=self._calculate_overall_progress(),
             elapsed_time_ms=self._calculate_elapsed_time(),

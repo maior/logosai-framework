@@ -24,7 +24,7 @@ import asyncio
 import logging
 import time
 import uuid
-from typing import Any, AsyncGenerator, Callable, Dict, List, Optional
+from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Union
 
 from .models import (
     ExecutionPlan,
@@ -38,6 +38,8 @@ from .plan_validator import PlanValidator
 from .data_transformer import DataTransformer
 from .execution_engine import ExecutionEngine, AgentExecutor
 from .result_aggregator import ResultAggregator
+from .answer import fit_answer
+from .workflow_store import WorkflowStore
 from .progress_streamer import ProgressStreamer
 from .exceptions import OrchestratorError, PlanValidationError
 
@@ -54,7 +56,11 @@ class WorkflowOrchestrator:
     Example (simple):
         orchestrator = WorkflowOrchestrator(agent_executor=my_executor)
         result = await orchestrator.run("Compare today's weather in Seoul and Busan")
-        print(result.final_output)
+        print(result.final_output)              # what the agents returned
+
+    Example (one answer, checked against the question — costs two more model calls):
+        result = await orchestrator.answer("Compare today's weather in Seoul and Busan")
+        print(result.answer.text, result.answer.passed)
 
     Example (with streaming):
         orchestrator = WorkflowOrchestrator(agent_executor=my_executor)
@@ -72,6 +78,7 @@ class WorkflowOrchestrator:
         enable_validation: bool = True,
         enable_streaming: bool = True,
         llm_invoke: Optional[LLMInvoke] = None,
+        store: Optional[WorkflowStore] = None,
     ):
         """
         Initialize Workflow Orchestrator.
@@ -82,7 +89,9 @@ class WorkflowOrchestrator:
             enable_validation: Whether to validate plans before execution
             enable_streaming: Whether to emit progress events
             llm_invoke: 플래너가 쓸 LLM (async prompt -> str). 없으면 LLMClient
+            store: Saves each workflow to disk, so ``resume(workflow_id)`` works after a restart
         """
+        self._store = store
         self.registry = registry or get_registry()
         self.enable_validation = enable_validation
         self.enable_streaming = enable_streaming
@@ -121,6 +130,7 @@ class WorkflowOrchestrator:
             registry=self.registry,
             transformer=self._transformer,
             streamer=streamer,
+            store=self._store,
         )
 
         self._aggregator = ResultAggregator(
@@ -168,10 +178,12 @@ class WorkflowOrchestrator:
             if self.enable_validation:
                 validation_result = await self._validator.validate(plan)
                 if not validation_result.is_valid:
-                    raise PlanValidationError(
+                    error = PlanValidationError(
                         message="Plan validation failed",
                         validation_errors=validation_result.errors,
                     )
+                    error.plan = plan
+                    raise error
 
             # Step 3: Execute plan
             result = await self._engine.execute(plan, context)
@@ -192,6 +204,41 @@ class WorkflowOrchestrator:
             # Cleanup
             if streamer:
                 await streamer.close()
+
+    async def resume(
+        self,
+        result: Union[WorkflowResult, str],
+        answers: Optional[Dict[str, Any]] = None,
+        context: Optional[Dict[str, Any]] = None,
+        **options: bool,
+    ) -> WorkflowResult:
+        """Carry on with a workflow that stopped. See ``ExecutionEngine.resume`` for the options."""
+        self._init_components(None)
+        return await self._engine.resume(result, answers, context, **options)
+
+    async def answer(
+        self,
+        query: Union[str, WorkflowResult],
+        context: Optional[Dict[str, Any]] = None,
+    ) -> WorkflowResult:
+        """Run a query and put one answer to it in ``result.answer`` (see ``logosai.orchestration.answer``).
+
+        Also takes a result you already have, e.g. from ``resume``.
+        """
+        if isinstance(query, str):
+            try:
+                result = await self.run(query, context)
+            except PlanValidationError as e:
+                plan = getattr(e, "plan", None)
+                if plan is None or plan.stages or not plan.capability_gap:
+                    raise
+                result = WorkflowResult(False, plan.plan_id or "", query, plan=plan)     # nobody can do it: say so
+        else:
+            result = query
+        if self._planner is None:
+            self._init_components(None)
+        result.answer = await fit_answer(result, self._planner._call_llm)
+        return result
 
     async def run_streaming(
         self,

@@ -41,6 +41,8 @@ from .progress_streamer import ProgressStreamer
 from .plan_validator import PlanValidator
 from .data_transformer import DataTransformer
 from .execution_engine import ExecutionEngine
+from .workflow_store import SavedWorkflow, WorkflowStore
+from .answer import Answer, fit_answer
 from .result_aggregator import ResultAggregator
 from .planner import QueryPlanner
 from .workflow_orchestrator import WorkflowOrchestrator
@@ -53,4 +55,5 @@ __all__ = [
     "AgentNotFoundError", "CircularDependencyError", "SchemaCompatibilityError",
     "AgentRegistry", "get_registry", "ProgressStreamer", "PlanValidator",
     "DataTransformer", "ExecutionEngine", "ResultAggregator", "QueryPlanner", "WorkflowOrchestrator",
+    "WorkflowStore", "SavedWorkflow", "Answer", "fit_answer",
 ]

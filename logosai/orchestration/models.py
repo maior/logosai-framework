@@ -237,6 +237,9 @@ class ExecutionStage:
     # Dependencies
     depends_on: Optional[List[int]] = None  # Previous stage IDs
 
+    # Run this stage only if the earlier results call for it (forms: logosai.orchestration.conditions)
+    when: Any = None
+
     def get_agent_count(self) -> int:
         return len(self.agents)
 
@@ -287,7 +290,9 @@ class ExecutionPlan:
                             "output_to": agent.output_to,
                         }
                         for agent in stage.agents
-                    ]
+                    ],
+                    **({"when": str(stage.when) if callable(stage.when) else stage.when}
+                       if stage.when is not None else {}),
                 }
                 for stage in self.stages
             ],
@@ -343,6 +348,9 @@ class StageResult:
     # Aggregated data for next stage
     aggregated_output: Any = None
 
+    # Its `when` said no: no agent was called, and that is not a failure
+    skipped: bool = False
+
     def get_successful_results(self) -> List[AgentResult]:
         return [r for r in self.results if r.success]
 
@@ -377,6 +385,12 @@ class WorkflowResult:
     successful_agents: int = 0
     failed_agents: int = 0
 
+    # Runs that stopped for a person's decision: run id -> agent id. Not success, not failure.
+    waiting: Dict[str, str] = field(default_factory=dict)
+
+    # One answer to the query, checked against it (orchestrator.answer / fit_answer). None: not asked for.
+    answer: Any = None
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "success": self.success,
@@ -387,16 +401,19 @@ class WorkflowResult:
             "total_agents_executed": self.total_agents_executed,
             "successful_agents": self.successful_agents,
             "failed_agents": self.failed_agents,
+            "waiting": self.waiting,
             "error": self.error,
             "stages": [
                 {
                     "stage_id": stage.stage_id,
                     "success": stage.success,
                     "total_time_ms": stage.total_time_ms,
-                    "results": [r.to_dict() for r in stage.results]
+                    "results": [r.to_dict() for r in stage.results],
+                    **({"skipped": True} if stage.skipped else {}),
                 }
                 for stage in self.stages
-            ]
+            ],
+            **({"answer": vars(self.answer)} if self.answer is not None else {}),
         }
 
 

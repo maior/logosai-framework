@@ -887,7 +887,7 @@ class QueryPlanner:
             query=query,
             workflow_strategy=plan_data.get("workflow_strategy", "sequential"),
             stages=stages,
-            final_aggregation=plan_data.get("final_aggregation", {"type": "combine"}),
+            final_aggregation=plan_data.get("final_aggregation") or {"type": "combine"},      # 모델이 null 을 적기도 한다
             reasoning=plan_data.get("reasoning", ""),
             plan_id=plan_id,
             capability_gap=capability_gap,

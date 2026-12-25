@@ -20,6 +20,7 @@ import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .models import ExecutionPlan, ExecutionStage, AgentTask
+from .conditions import errors_in
 from .agent_registry import AgentRegistry, get_registry
 from .progress_streamer import ProgressStreamer
 from .exceptions import (
@@ -388,7 +389,13 @@ class PlanValidator:
                 f"Must be one of: sequential, parallel, hybrid"
             )
 
+        earlier: Set[str] = set()
         for stage in plan.stages:
+            if stage.when is not None:
+                errors.extend(f"Stage {stage.stage_id} `when`: {e}" for e in (
+                    errors_in(stage.when, earlier) if earlier else ["the first stage has nothing to look at"]))
+            earlier.update(a.agent_id for a in stage.agents)
+
             if not stage.agents:
                 errors.append(f"Stage {stage.stage_id} has no agents")
 
