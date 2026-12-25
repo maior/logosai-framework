@@ -79,7 +79,7 @@ class SimpleAgent(LogosAIAgent):
                 if self.llm_provider is None:
                     self.llm_provider = get_default_provider()
                 if self.llm_model is None:
-                    self.llm_model = get_default_model()
+                    self.llm_model = get_default_model(self.llm_provider)
             except Exception:
                 self.llm_provider = self.llm_provider or "google"
                 self.llm_model = self.llm_model or "gemini-2.5-flash-lite"
@@ -415,8 +415,8 @@ def agent(
     name: str,
     description: str = "",
     agent_type: Union[AgentType, str] = AgentType.CUSTOM,
-    provider: str = "google",
-    model: str = None,  # reads from ~/.logosai/config.json
+    provider: str = None,  # LOGOSAI_LLM_PROVIDER, ~/.logosai/config.json, or the key you have
+    model: str = None,  # that provider's model
     temperature: float = 0.7,
     max_tokens: int = 4000,
 ):
@@ -482,8 +482,8 @@ def create_simple_agent(
     name: str,
     handle_func: Callable,
     description: str = "",
-    provider: str = "google",
-    model: str = None,  # reads from ~/.logosai/config.json
+    provider: str = None,  # LOGOSAI_LLM_PROVIDER, ~/.logosai/config.json, or the key you have
+    model: str = None,  # that provider's model
     temperature: float = 0.7,
     max_tokens: int = 4000,
     **kwargs,

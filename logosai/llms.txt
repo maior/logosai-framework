@@ -145,7 +145,8 @@ The pieces:
 - **Executor.** `async (agent_id, query, context) -> result` runs one agent. Return the agent's
   `AgentResponse` or a dict such as `{"success": True, "result": ...}`.
 - **LLM.** `llm_invoke` is `async (prompt) -> str`. If you omit it, the planner uses `LLMClient`
-  (provider and model come from `~/.logosai/config.json`).
+  (provider and model come from `LOGOSAI_LLM_PROVIDER` / `LOGOSAI_LLM_MODEL`, then `~/.logosai/config.json`,
+  then the provider whose key is set).
 
 ```python
 import asyncio
@@ -370,7 +371,7 @@ import asyncio
 from logosai import LLMClient
 
 async def main():
-    client = LLMClient()                     # provider/model from ~/.logosai/config.json
+    client = LLMClient()                     # provider/model: env, config file, or the key you have
     response = await client.invoke("Explain async/await in one sentence", max_tokens=200)
     print(response.content)
     if response.metadata.get("truncated"):   # True / False / None (provider gave no reason)

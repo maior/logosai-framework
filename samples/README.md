@@ -2,12 +2,18 @@
 
 Minimal examples for the LogosAI agent framework.
 
-## Quick Start (v0.9.0)
+## Quick Start
 
-The fastest ways to get started — pick the style that suits you:
+The samples are in the repository, not in the pip package:
 
 ```bash
-pip install logosai[llm]
+git clone https://github.com/maior/logosai-framework && cd logosai-framework/samples
+pip install "logosai[llm]"
+
+logosai demo                     # four agents together, no API key
+python calculator_agent.py       # one agent, no API key
+
+# These call a model. Set the key you have: GOOGLE_API_KEY, OPENAI_API_KEY or ANTHROPIC_API_KEY
 
 # One-line LLM call (no agent needed)
 python quick_llm_example.py
@@ -32,7 +38,7 @@ python decorator_agent.py
 | `sample_acp_server.py` | Classic ACP server hosting 2 agents | No |
 | `agents.json` | Sample agent configuration | No |
 
-## Creating Agents — Three Ways
+## Creating Agents
 
 ### 1. SimpleAgent (Recommended)
 
@@ -64,7 +70,7 @@ async def my_agent(query, context=None, llm=None):
 ```python
 from logosai import quick_llm
 
-answer = await quick_llm("What is the capital of France?")
+answer = await quick_llm("What is the capital of France?")     # inside an async function
 ```
 
 ### 4. Classic LogosAIAgent

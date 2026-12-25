@@ -3,7 +3,9 @@
 Reads from (in priority order):
   1. ~/.logosai/config.json  (user config, created by `logosai init`)
   2. Environment variables    (LOGOSAI_LLM_PROVIDER, LOGOSAI_LLM_MODEL)
-  3. Hardcoded fallback       (google / gemini-2.5-flash-lite)
+  3. The provider whose API key is set (Google first), then google
+
+The model follows the provider: one set for another provider is never used (PROVIDER_MODELS).
 
 Usage:
     from logosai.config.llm_defaults import get_default_provider, get_default_model
@@ -18,12 +20,22 @@ Usage:
 
 import json
 import os
-from typing import Dict, Any
+from typing import Any, Dict, Optional
 
-# Hardcoded fallback (used only when no config file and no env vars)
+# The model used when none is set, per provider. A provider that is not here needs a model from the user.
+PROVIDER_MODELS = {
+    "google": "gemini-2.5-flash-lite",
+    "openai": "gpt-4.1-mini",
+    "anthropic": "claude-haiku-5-5",
+    "ollama": "llama3.1",
+}
+# With no provider set anywhere, the first of these with a key is used.
+PROVIDER_KEYS = {"google": "GOOGLE_API_KEY", "openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
+
+# Fallback (used only when no config file and no env vars). None = decided when asked, see get_default_*
 _FALLBACK = {
-    "provider": "google",
-    "model": "gemini-2.5-flash-lite",
+    "provider": None,
+    "model": None,
     "temperature": 0.7,
     "max_tokens": 4096,
     "base_url": None,   # 온-프렘 OpenAI-호환 endpoint (vLLM/LMStudio/Ollama /v1 등)
@@ -71,9 +83,12 @@ def _load_config() -> Dict[str, Any]:
     env_model = os.environ.get("LOGOSAI_LLM_MODEL")
     env_temp = os.environ.get("LOGOSAI_LLM_TEMPERATURE")
     if env_provider:
+        if env_provider.lower() != (config["provider"] or "google").lower():
+            config["model"] = None      # the file's model belongs to the file's provider
         config["provider"] = env_provider
     if env_model:
         config["model"] = env_model
+        config["model_for_any"] = not env_provider    # LOGOSAI_LLM_MODEL alone names no provider
     if env_temp:
         try:
             config["temperature"] = float(env_temp)
@@ -95,12 +110,23 @@ def _load_config() -> Dict[str, Any]:
 
 def get_default_provider() -> str:
     """Get default LLM provider (e.g., 'google', 'openai', 'anthropic')."""
-    return _load_config()["provider"]
+    configured = _load_config()["provider"]
+    if configured:
+        return configured
+    # Not cached: load_dotenv() often runs after the first import.
+    return next((p for p, key in PROVIDER_KEYS.items() if os.environ.get(key)), "google")
 
 
-def get_default_model() -> str:
-    """Get default LLM model name (e.g., 'gemini-2.5-flash-lite')."""
-    return _load_config()["model"]
+def get_default_model(provider: Optional[str] = None) -> Optional[str]:
+    """The model for `provider` (default: the default provider), e.g. 'gemini-2.5-flash-lite'.
+
+    The configured model counts for the configured provider, and LOGOSAI_LLM_MODEL set on its own for
+    any. None: this provider has no default.
+    """
+    config, default = _load_config(), get_default_provider().lower()
+    provider = (provider or default).lower()
+    mine = provider == default or config.get("model_for_any")
+    return (config["model"] if mine else None) or PROVIDER_MODELS.get(provider)
 
 
 def get_base_url():
@@ -135,7 +161,7 @@ def get_default_max_tokens() -> int:
 
 def get_llm_defaults() -> Dict[str, Any]:
     """Get all LLM defaults as dict."""
-    return dict(_load_config())
+    return {**_load_config(), "provider": get_default_provider(), "model": get_default_model()}
 
 
 def reload_config():

@@ -164,10 +164,10 @@ async def test_per_call_max_tokens_reaches_the_provider(make):
 
 @pytest.mark.parametrize("make", [_openai_client, _anthropic_client])
 async def test_constructor_max_tokens_is_the_default(make):
-    """대조군 — 인자를 안 주면 생성자 값(기본 2000)."""
+    """대조군 — 인자를 안 주면 생성자 값(기본 2000, 생각한 토큰이 한도에 드는 Claude 는 8000)."""
     client, cap = make()
     await client.invoke("q")
-    assert cap.seen["max_tokens"] == client.max_tokens == 2000
+    assert cap.seen["max_tokens"] == client.max_tokens == (8000 if client.provider == "anthropic" else 2000)
 
 
 # ── 도구 호출 경로 (invoke_with_tools) ────────────────────────────────

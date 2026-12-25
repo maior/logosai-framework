@@ -5,7 +5,7 @@ config(~/.logosai/config.json / env)에서 오지만 프로바이더는 __init__
 리터럴 "google" 로 하드코딩돼 config.llm.provider 가 무시됐다. 계약:
   - 프로바이더 미지정 시 config/env(_get_default_provider)에서 결정.
   - 명시적 provider 인자는 config 를 이긴다(오버라이드).
-  - 모델도 계속 config-driven(회귀 잠금).
+  - 모델도 계속 config-driven(회귀 잠금) — 설정한 제공사에 한해서.
   - env LOGOSAI_LLM_PROVIDER 로 전환 가능(온-프렘 대비).
 
 두 가지로 돈다 (2026-11-10):
@@ -79,9 +79,11 @@ def test_p4_explicit_provider_argument_wins(monkeypatch):
     assert _LLMClient()(provider="anthropic").provider == "anthropic"
 
 
-def test_p5_explicit_provider_still_uses_config_model():
-    """P-5 명시적 provider + 모델은 여전히 config"""
-    assert _LLMClient()(provider="anthropic").model == _defaults().get_default_model()
+def test_p5_explicit_provider_never_gets_another_providers_model():
+    """P-5 명시적 provider → 그 제공사의 모델 (2026-12-25: 예전 계약은 gemini 이름을 Anthropic 에 보냈다)"""
+    other = "openai" if _defaults().get_default_provider() == "anthropic" else "anthropic"
+    model = _LLMClient()(provider=other).model
+    assert model == _defaults().PROVIDER_MODELS[other] != _defaults().get_default_model()
 
 
 def test_p6_env_model_is_honored_regardless_of_provider(monkeypatch):

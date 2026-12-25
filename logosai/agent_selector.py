@@ -750,8 +750,6 @@ class AgentSelector:
             from logosai.utils.llm_client import LLMClient, LLMMessage
             
             llm_client = LLMClient(
-                provider="google",
-                model="gemini-2.5-flash-lite",
                 temperature=0.3
             )
             

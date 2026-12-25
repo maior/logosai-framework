@@ -3,6 +3,7 @@
 Usage:
     logosai init                  Initialize ~/.logosai/ with config and database
     logosai serve [--port 9000]   Start agent server
+    logosai demo                  Watch four agents work together, no API key needed
     logosai status                Show agent server status
     logosai agents                List registered agents
     logosai mcp --acp URL         Expose an ACP server to MCP clients (Claude Code, Codex) over stdio
@@ -22,11 +23,6 @@ DB_PATH = os.path.join(LOGOSAI_DIR, "logosai.db")
 
 DEFAULT_CONFIG = {
     "mode": "personal",
-    "version": "0.12.0",
-    "llm": {
-        "provider": "google",
-        "model": "gemini-2.5-flash-lite",
-    },
     "server": {
         "host": "localhost",
         "port": 9000,
@@ -47,8 +43,12 @@ def cmd_init(args):
         print("Use --force to reinitialize.")
         return
 
+    from logosai import __version__
+    from logosai.config.llm_defaults import PROVIDER_KEYS, get_default_model, get_default_provider
+    config = {**DEFAULT_CONFIG, "version": __version__,
+              "llm": {"provider": get_default_provider(), "model": get_default_model()}}
     with open(CONFIG_PATH, "w") as f:
-        json.dump(DEFAULT_CONFIG, f, indent=2)
+        json.dump(config, f, indent=2)
 
     # Initialize SQLite database
     async def _init_db():
@@ -66,8 +66,9 @@ LogosAI initialized!
   Database: {DB_PATH}
 
 Quick start:
-  1. Set your API key:
-     export GOOGLE_API_KEY=your-key
+  1. Set the API key you have (GOOGLE_API_KEY, OPENAI_API_KEY or ANTHROPIC_API_KEY):
+     export {PROVIDER_KEYS.get(config["llm"]["provider"], "GOOGLE_API_KEY")}=your-key
+     The model is {config["llm"]["provider"]}/{config["llm"]["model"]}; change it in the config file above.
 
   2. Create an agent:
      from logosai import agent, AgentResponse
@@ -91,7 +92,10 @@ def cmd_serve(args):
 
 def cmd_status(args):
     """Show status."""
-    print(f"LogosAI Personal v0.12.0")
+    from logosai import __version__
+    from logosai.config.llm_defaults import get_default_model, get_default_provider
+    print(f"LogosAI v{__version__}")
+    print(f"  Model in use: {get_default_provider()}/{get_default_model() or '(none: set LOGOSAI_LLM_MODEL)'}")
     print(f"  Config: {CONFIG_PATH} {'(exists)' if os.path.exists(CONFIG_PATH) else '(not initialized)'}")
     print(f"  Database: {DB_PATH} {'(exists)' if os.path.exists(DB_PATH) else '(not initialized)'}")
 
@@ -99,17 +103,22 @@ def cmd_status(args):
         with open(CONFIG_PATH) as f:
             config = json.load(f)
         print(f"  Mode: {config.get('mode', 'unknown')}")
-        print(f"  LLM: {config.get('llm', {}).get('provider', '?')}/{config.get('llm', {}).get('model', '?')}")
 
     # Check API keys
     for key_name in ["GOOGLE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]:
         val = os.environ.get(key_name, "")
-        status = f"***{val[-4:]}" if val else "(not set)"
+        status = "(set)" if val else "(not set)"
         print(f"  {key_name}: {status}")
 
     if os.path.exists(DB_PATH):
         size = os.path.getsize(DB_PATH)
         print(f"  DB size: {size / 1024:.1f} KB")
+
+
+def cmd_demo(args):
+    """Four agents, one question."""
+    from logosai.demo import main as demo_main
+    return demo_main(live=args.live)
 
 
 def cmd_agents(args):
@@ -465,6 +474,10 @@ def main():
     # status
     sub.add_parser("status", help="Show status")
 
+    # demo
+    p_demo = sub.add_parser("demo", help="Watch four agents work together, no API key needed")
+    p_demo.add_argument("--live", action="store_true", help="Let your model plan and answer (needs an API key, about 4 model calls)")
+
     # agents
     p_agents = sub.add_parser("agents", help="List registered agents")
     p_agents.add_argument("--port", type=int, default=9000)
@@ -576,6 +589,8 @@ def main():
         cmd_serve(args)
     elif args.command == "status":
         cmd_status(args)
+    elif args.command == "demo":
+        sys.exit(cmd_demo(args))
     elif args.command == "agents":
         cmd_agents(args)
     elif args.command == "mcp":

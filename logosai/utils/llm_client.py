@@ -34,12 +34,16 @@ except ImportError:
     import logging
     logger = logging.getLogger(__name__)
 
-def _get_default_model():
-    try:
-        from ..config.llm_defaults import get_default_model
-        return get_default_model()
-    except Exception:
-        return "gemini-2.5-flash-lite"
+def _get_default_model(provider=None):
+    from ..config.llm_defaults import get_default_model
+    return get_default_model(provider)
+
+
+def _get_configured_model():
+    """config/env 에 직접 적은 모델. 없으면 None."""
+    from ..config import llm_defaults
+    return llm_defaults._load_config().get("model")
+
 
 def _get_default_provider():
     try:
@@ -526,11 +530,15 @@ class LLMClient:
         if not self.model:
             # 레지스트리 기본 모델: 설정 공급자가 이 공급자가 아닐 때만 — 그때 설정 모델은 남의
             # 공급자 것이다(gemini 이름을 exaone 서버에 보내면 안 된다).
-            _reg_model = self._compat_def.get("default_model")
-            if _reg_model and self.provider != (_get_default_provider() or "").lower():
-                self.model = _reg_model
-            else:
-                self.model = _get_default_model()
+            # 1군도 같다(2026-12-25): LOGOSAI_LLM_PROVIDER=openai 만 바꾸면 gemini 이름이 OpenAI 로 갔다.
+            self.model = _get_default_model(self.provider) or self._compat_def.get("default_model")
+            if not self.model or (self.base_url and self.provider == "openai"):
+                self.model = _get_configured_model() or self.model     # 이름을 모르는 내 서버 — 적어 둔 모델이 그 서버 것이다
+            if not self.model:
+                raise ValueError(
+                    f"No model set for the provider '{self.provider}'.\n"
+                    f"  Fix:  export LOGOSAI_LLM_MODEL=<model name>   or pass model=... to LLMClient"
+                )
         
         if not self.api_key:
             import os
@@ -554,7 +562,8 @@ class LLMClient:
             self.api_key = "sk-local-onprem"
         
         if self.max_tokens is None:
-            self.max_tokens = self._compat_def.get("default_max_tokens", 2000)
+            # 새 Claude 는 기본으로 생각하고, 생각한 토큰이 이 한도에 든다 — 2000 이면 답 전에 끊길 수 있다.
+            self.max_tokens = self._compat_def.get("default_max_tokens", 8000 if self.provider == "anthropic" else 2000)
         if self.timeout is None:
             self.timeout = self._compat_def.get("default_timeout")
         
@@ -588,7 +597,7 @@ class LLMClient:
                 self.timeout = default_settings.get("timeout", 60)
                 
         except Exception as e:
-            logger.warning(f"설정 로드 중 오류: {e}, 기본값 사용")
+            logger.warning(f"Could not read the settings: {e}. Using defaults")
     
     async def initialize(self) -> bool:
         """클라이언트 초기화"""
@@ -606,20 +615,21 @@ class LLMClient:
                 self._client = AsyncOpenAI(**_oai_kwargs)
                 self._langchain_client = None
                 if self.base_url:
-                    logger.info(f"LLM 클라이언트 초기화(온-프렘): {self.provider}/{self.model} @ {self.base_url}")
+                    logger.info(f"LLM client: your own server, {self.provider}/{self.model} @ {self.base_url}")
 
             elif self.provider == "google":
                 # API 키가 설정되어 있는지 확인
                 if not self.api_key:
                     raise ValueError(
-                        "GOOGLE_API_KEY is not set (the default provider is Google Gemini).\n"
+                        "GOOGLE_API_KEY is not set (the provider is Google Gemini).\n"
                         "  Fix:  export GOOGLE_API_KEY=<your key>   (create one at https://aistudio.google.com/apikey)\n"
-                        "  Or pass api_key=... to LLMClient, or switch provider: "
+                        "  Or use the key you have:  export OPENAI_API_KEY=...  or  ANTHROPIC_API_KEY=...\n"
+                        "  Or pass api_key=... to LLMClient, or pick one: "
                         "LOGOSAI_LLM_PROVIDER=openai|anthropic|ollama|..."
                     )
                 
                 self._client = genai.Client(api_key=self.api_key)
-                logger.info(f"Google genai 클라이언트 생성 완료 - API 키: {'***' + self.api_key[-4:] if len(self.api_key) > 4 else 'None'}")
+                logger.debug("Google genai client created")
                 # Google은 별도의 LangChain 클라이언트 초기화 하지 않음 (직접 API 사용)
             
             elif self.provider == "anthropic":
@@ -635,14 +645,14 @@ class LLMClient:
                     base_url=self.base_url,
                 )
                 self._langchain_client = None
-                logger.info(f"LLM 클라이언트 초기화(OpenAI-호환): {self.provider}/{self.model} @ {self.base_url}")
+                logger.info(f"LLM client: OpenAI-compatible, {self.provider}/{self.model} @ {self.base_url}")
             
             self._initialized = True
-            logger.info(f"LLM 클라이언트 초기화 완료: {self.provider}/{self.model}")
+            logger.info(f"LLM client ready: {self.provider}/{self.model}")
             return True
             
         except Exception as e:
-            logger.error(f"LLM 클라이언트 초기화 실패: {e}")
+            logger.error(f"LLM client initialization failed: {e}")
             self._init_error = e
             return False
 
@@ -948,7 +958,7 @@ class LLMClient:
                     logger.debug(f"LLM retry {attempt+1}/{max_retries}: {type(e).__name__} (delay={delay:.1f}s)")
                     await _aio.sleep(delay)
                     continue
-                logger.error(f"LLM 호출 실패 ({max_retries+1}회 시도): {e}")
+                logger.error(f"LLM call failed after {max_retries+1} attempts: {e}")
                 raise
     
     def _onprem_extra(self) -> Dict[str, Any]:
@@ -979,6 +989,14 @@ class LLMClient:
         2026-11-17 실측: gpt-6.1-sol 은 max_tokens 를, claude-haiku-5-5 는 temperature 를 거절했다."""
         status = getattr(err, "status_code", None)
         msg = str(err).lower()
+        if isinstance(err, TypeError):
+            # anthropic 2.x 에는 temperature 인자가 없다(API 2026-10-21 에서 삭제) — 요청 전에 SDK 가 거절한다.
+            known = _PARAM_QUIRKS.get(self._quirk_key(), {})
+            if "unexpected keyword argument 'temperature'" not in msg or known.get("no_temperature"):
+                return False
+            _PARAM_QUIRKS[self._quirk_key()] = {**known, "no_temperature": True}
+            logger.debug(f"{self.provider}: this SDK takes no temperature, sending requests without it")
+            return True
         if status != 400 and not (status is None and "error code: 400" in msg):
             return False
         learned = dict(_PARAM_QUIRKS.get(self._quirk_key(), {}))
@@ -996,7 +1014,7 @@ class LLMClient:
         if learned == before:
             return False
         _PARAM_QUIRKS[self._quirk_key()] = learned
-        logger.warning(f"{self.provider}/{self.model}: 요청 인자 조정 {learned} — 제공사 거절: {str(err)[:160]}")
+        logger.warning(f"{self.provider}/{self.model}: request adjusted {learned}, the provider refused: {str(err)[:160]}")
         return True
 
     async def _adapting(self, call):
@@ -1185,7 +1203,7 @@ class LLMClient:
             try:
                 return await self._call_openai_with_tools(formatted, tools, **kwargs)
             except Exception as e:
-                logger.warning(f"native tool calling 실패, 프롬프트 폴백: {e}")
+                logger.warning(f"Native tool calling failed, asking in the prompt instead: {e}")
                 # 인자를 고쳐 봐도 제공사가 "이 API 에서는 도구+추론이 안 된다"고 하면 다음에도 같다 —
                 # 도구 호출마다 거절당할 요청을 먼저 보내지 않게 기억한다(gpt-6.1-sol, 2026-11-17).
                 _m = str(e).lower()
@@ -1199,7 +1217,7 @@ class LLMClient:
             try:
                 return await self._call_anthropic_with_tools(formatted, tools, **kwargs)
             except Exception as e:
-                logger.warning(f"anthropic native tool calling 실패, 프롬프트 폴백: {e}")
+                logger.warning(f"Anthropic native tool calling failed, asking in the prompt instead: {e}")
                 return await self._call_with_tools_fallback(formatted, tools, **kwargs)
         # 그 외: 도구 설명을 시스템 프롬프트에 포함하는 폴백
         return await self._call_with_tools_fallback(formatted, tools, **kwargs)
@@ -1216,7 +1234,7 @@ class LLMClient:
                 return await self._call_openai_responses_with_tools(messages, tools, **kwargs)
             except Exception as e:
                 quirks["no_responses_tools"] = True
-                logger.warning(f"{self.model}: Responses API 도구 호출 실패, 프롬프트 폴백: {str(e)[:160]}")
+                logger.warning(f"{self.model}: tool call through the Responses API failed, asking in the prompt instead: {str(e)[:160]}")
         return await self._call_with_tools_fallback(messages, tools, **kwargs)
 
     async def _call_openai_responses_with_tools(self, messages: List[LLMMessage], tools: List[Dict[str, Any]],
@@ -1578,7 +1596,7 @@ class LLMClient:
                     os.environ[var] = value
             
         except Exception as e:
-            logger.error(f"직접 OpenAI API 호출도 실패: {e}")
+            logger.error(f"OpenAI API call failed: {e}")
             raise
     
     async def _call_google(self, messages: List[LLMMessage], **kwargs) -> LLMResponse:
@@ -1604,7 +1622,7 @@ class LLMClient:
             else:
                 final_content = "안녕하세요"
             
-            logger.debug(f"Google API 호출 - 모델: {self.model}, 내용: {final_content[:100]}...")
+            logger.debug(f"Google API call - model: {self.model}, content: {final_content[:100]}...")
             
             # Google Gemini API 호출
             config = types.GenerateContentConfig(
@@ -1614,9 +1632,9 @@ class LLMClient:
             
             if system_instruction:
                 config.system_instruction = system_instruction
-                logger.debug(f"시스템 지시사항: {system_instruction[:100]}...")
+                logger.debug(f"System instruction: {system_instruction[:100]}...")
             
-            logger.debug(f"max_output_tokens 설정: {config.max_output_tokens}")
+            logger.debug(f"max_output_tokens: {config.max_output_tokens}")
             
             # 동기 호출 (Google genai 라이브러리가 현재 비동기를 지원하지 않음)
             import asyncio
@@ -1630,16 +1648,16 @@ class LLMClient:
                         contents=final_content
                     )
                 except Exception as e:
-                    logger.error(f"Google API 직접 호출 오류: {e}")
-                    logger.error(f"오류 타입: {type(e).__name__}")
-                    logger.error(f"API 키 확인: {'***' + self.api_key[-4:] if self.api_key and len(self.api_key) > 4 else 'None'}")
-                    logger.error(f"모델명: {self.model}")
+                    logger.error(f"Google API call error: {e}")
+                    logger.error(f"Error type: {type(e).__name__}")
+                    logger.error(f"API key: {'set' if self.api_key else 'not set'}")
+                    logger.error(f"Model: {self.model}")
                     raise
             
             response = await loop.run_in_executor(None, sync_call)
             
             # 응답 디버깅
-            logger.debug(f"Google API 응답 타입: {type(response)}")
+            logger.debug(f"Google API response type: {type(response)}")
             
             # 응답에서 텍스트 추출
             response_text = ""
@@ -1647,14 +1665,14 @@ class LLMClient:
             # 먼저 text 속성 확인
             if hasattr(response, 'text') and response.text:
                 response_text = response.text
-                logger.debug(f"response.text 길이: {len(response_text)} chars")
-                logger.debug(f"response.text 미리보기: {response_text[:200] if response_text else 'EMPTY'}")
+                logger.debug(f"response.text length: {len(response_text)} chars")
+                logger.debug(f"response.text preview: {response_text[:200] if response_text else 'EMPTY'}")
             
             # text가 없으면 candidates 확인
             if not response_text and hasattr(response, 'candidates'):
                 # candidates가 있는 경우
-                logger.debug(f"response.text가 비어있음, candidates 확인 중...")
-                logger.debug(f"candidates 수: {len(response.candidates) if response.candidates else 0}")
+                logger.debug("response.text is empty, reading candidates...")
+                logger.debug(f"candidates: {len(response.candidates) if response.candidates else 0}")
                 if response.candidates and len(response.candidates) > 0:
                     candidate = response.candidates[0]
                     if hasattr(candidate, 'content'):
@@ -1666,12 +1684,12 @@ class LLMClient:
                             response_text = str(candidate.content)
                     elif hasattr(candidate, 'text'):
                         response_text = candidate.text
-                    logger.debug(f"candidates에서 추출: {len(response_text)} chars")
+                    logger.debug(f"from candidates: {len(response_text)} chars")
             
             if not response_text:
-                logger.warning(f"응답에서 텍스트를 추출할 수 없습니다. 전체 응답: {response}")
+                logger.warning(f"No text in the response: {response}")
             else:
-                logger.debug(f"Google API 응답 성공: {len(response_text)} chars")
+                logger.debug(f"Google API answered: {len(response_text)} chars")
             
             return LLMResponse(
                 content=response_text or "",
@@ -1682,21 +1700,21 @@ class LLMClient:
             
         except Exception as e:
             # 상세한 오류 정보 로깅
-            logger.error(f"Google API 호출 중 오류 발생:")
-            logger.error(f"  오류 타입: {type(e).__name__}")
-            logger.error(f"  오류 메시지: {str(e)}")
-            logger.error(f"  사용 모델: {self.model}")
-            logger.error(f"  API 키 상태: {'설정됨' if self.api_key else '설정되지 않음'}")
+            logger.error("Google API call failed:")
+            logger.error(f"  Error type: {type(e).__name__}")
+            logger.error(f"  Message: {str(e)}")
+            logger.error(f"  Model: {self.model}")
+            logger.error(f"  API key: {'set' if self.api_key else 'not set'}")
             
             # 가능한 해결책 제안
             if "authentication" in str(e).lower() or "api_key" in str(e).lower():
-                logger.error("  💡 해결책: GOOGLE_API_KEY 환경변수를 확인하세요.")
+                logger.error("  Fix: check the GOOGLE_API_KEY environment variable.")
             elif "quota" in str(e).lower() or "limit" in str(e).lower():
-                logger.error("  💡 해결책: API 사용량 제한에 걸렸을 수 있습니다. 잠시 후 다시 시도하세요.")
+                logger.error("  Fix: you may have hit a rate limit. Try again in a moment.")
             elif "model" in str(e).lower():
-                logger.error("  💡 해결책: 모델명이 올바른지 확인하세요.")
+                logger.error("  Fix: check the model name.")
             else:
-                logger.error("  💡 해결책: 네트워크 연결 상태나 Google AI Studio에서 API 키 상태를 확인하세요.")
+                logger.error("  Fix: check the network, or the key in Google AI Studio.")
             
             raise
     
@@ -1803,7 +1821,7 @@ class LLMClient:
         return cls(provider="google", model=model, temperature=temperature, **kwargs)
     
     @classmethod
-    def create_anthropic(cls, model: str = "claude-3.5-sonnet", temperature: float = 0.7, **kwargs) -> 'LLMClient':
+    def create_anthropic(cls, model: str = None, temperature: float = 0.7, **kwargs) -> 'LLMClient':
         """Anthropic 클라이언트 생성 단축 메서드"""
         return cls(provider="anthropic", model=model, temperature=temperature, **kwargs)
     
@@ -1815,12 +1833,12 @@ class LLMClient:
 
 # 편의 함수들
 async def create_llm_client(
-    provider: str = "google",
+    provider: Optional[str] = None,
     model: Optional[str] = None,
     temperature: float = 0.7,
     **kwargs
 ) -> LLMClient:
-    """LLM 클라이언트 생성 및 초기화 (기본값: Google)"""
+    """LLM 클라이언트 생성 및 초기화 (기본값: 설정한 제공사, 없으면 키가 있는 제공사)"""
     client = LLMClient(provider=provider, model=model, temperature=temperature, **kwargs)
     await client.initialize()
     return client
@@ -1843,8 +1861,8 @@ def register_google_provider(api_key_env: str = "GOOGLE_API_KEY"):
     return register_provider(
         provider_name="google",
         api_key_env=api_key_env,
-        default_model=_get_default_model(),
-        fallback_model=_get_default_model()
+        default_model=_get_default_model("google"),
+        fallback_model=_get_default_model("google")
     )
 
 
@@ -1854,8 +1872,8 @@ def register_anthropic_provider(api_key_env: str = "ANTHROPIC_API_KEY"):
     return register_provider(
         provider_name="anthropic",
         api_key_env=api_key_env,
-        default_model="claude-3.5-sonnet",
-        fallback_model="claude-3.5-sonnet"
+        default_model=_get_default_model("anthropic"),
+        fallback_model=_get_default_model("anthropic")
     )
 
 
@@ -1875,7 +1893,7 @@ def register_ollama_provider():
 
 async def quick_llm(
     prompt: str,
-    provider: str = "google",
+    provider: Optional[str] = None,
     model: str = None,
     temperature: float = 0.7,
     system_prompt: Optional[str] = None,
@@ -1889,7 +1907,7 @@ async def quick_llm(
 
     Args:
         prompt: User prompt
-        provider: LLM provider (google, openai, anthropic, ollama)
+        provider: LLM provider (google, openai, anthropic, ollama). Default: the configured one, or the one you have a key for
         model: Model name
         temperature: Creativity (0.0-2.0)
         system_prompt: Optional system instruction

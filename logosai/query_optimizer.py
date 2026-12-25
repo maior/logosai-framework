@@ -126,11 +126,9 @@ class QueryOptimizer:
         try:
             if LLMClient:
                 self.llm_client = LLMClient(
-                    provider="google",
-                    model="gemini-2.5-flash-lite",
                     temperature=0.3
                 )
-                logger.info("LLM 클라이언트 초기화 성공 (Google Gemini)")
+                logger.info("LLM 클라이언트 초기화 성공")
         except Exception as e:
             logger.warning(f"LLM 클라이언트 초기화 실패: {e}")
             self.llm_client = None

@@ -11,11 +11,28 @@ LogosAI is a Python framework for AI agents. Write one agent in 4 lines, or regi
 Code checks that plan before anything runs, tools you mark wait for a named person, and a run with an ID can resume after a crash.
 
 ```bash
-pip install "logosai[llm]"        # framework + OpenAI, Anthropic and Gemini SDKs
-export GOOGLE_API_KEY=...         # default provider is Gemini — https://aistudio.google.com/apikey
+pip install "logosai[llm]"        # Python 3.11+; includes the OpenAI, Anthropic and Gemini SDKs
+logosai demo                      # four agents answer one question together. No API key needed
 ```
 
-No Google key? Use what you have: `export LOGOSAI_LLM_PROVIDER=openai` (or `anthropic`, `ollama`, …) and the matching key.
+Then set the one key you have. LogosAI uses that provider:
+
+```bash
+export GOOGLE_API_KEY=...         # or OPENAI_API_KEY=...  or ANTHROPIC_API_KEY=...
+logosai status                    # shows the provider and model in use
+logosai demo --live               # the same question, planned and answered by your model (about 4 calls)
+```
+
+| Provider | Key | Model used by default |
+|---|---|---|
+| Gemini | `GOOGLE_API_KEY` | `gemini-2.5-flash-lite` |
+| OpenAI | `OPENAI_API_KEY` | `gpt-4.1-mini` |
+| Anthropic | `ANTHROPIC_API_KEY` | `claude-haiku-5-5` |
+| Ollama (local) | none, set `LOGOSAI_LLM_PROVIDER=ollama` | `llama3.1` |
+
+With several keys set, Gemini comes first. Choose with `LOGOSAI_LLM_PROVIDER` and `LOGOSAI_LLM_MODEL`.
+Logs go to the terminal; `export LOGURU_LEVEL=WARNING` keeps only problems.
+
 Runnable scripts for everything below are in [`samples/`](samples/).
 
 > **Writing code with an LLM?** Give it the bundled guide: `python -m logosai.guide`
@@ -28,19 +45,20 @@ Runnable scripts for everything below are in [`samples/`](samples/).
 </p>
 
 - **Plan, check, run** is [`logosai.orchestration`](#multi-agent-orchestration). A plan that names a missing agent, has a circular dependency or an input that does not resolve is refused, and no agent starts.
-- **Approval and resume** belong to an agent's tool loop: see [Resume and tool approval](#resume-and-tool-approval--a-run-that-can-stop-and-carry-on). A whole multi-agent plan is not checkpointed yet.
+- **Approval and resume** belong to an agent's tool loop: see [Resume and tool approval](#resume-and-tool-approval--a-run-that-can-stop-and-carry-on). A whole multi-agent workflow is saved and resumed separately, with `WorkflowOrchestrator(store=WorkflowStore())`.
 
 ## What is in this package
 
-Everything in this table ships with `pip install logosai` and is covered by the test suite (about 1,300 tests).
+Everything in this table ships with `pip install logosai` and is covered by the test suite (about 1,700 tests).
 The last column says what we know from running it against real models, including what does not work well yet.
 
 | Area | What you get | Status and limits |
 |---|---|---|
+| **First run** | `logosai demo`, `logosai status` | The demo's plan and final wording are scripted unless you add `--live`; its agents are plain functions with made-up figures |
 | **Agent creation** | `@agent` decorator (4 lines), `SimpleAgent`, `LogosAIAgent` | Stable |
-| **LLM client** | One client for OpenAI, Anthropic, Gemini, Ollama and OpenAI-compatible servers; streaming; structured output | Adapts to a provider's rejected request parameter and remembers it. A model that refuses tools on chat.completions is asked through the Responses API (OpenAI only) |
+| **LLM client** | One client for OpenAI, Anthropic, Gemini, Ollama and OpenAI-compatible servers, picked by the key you have; streaming; structured output | Adapts to a provider's rejected request parameter and remembers it. A model that refuses tools on chat.completions is asked through the Responses API (OpenAI only) |
 | **Tool use** | `register_tool()`, `run_with_tools()` | A loop that ends with no answer is an error, not a success. Small models still skip tools sometimes |
-| **Resume and approval** | `run_id`, `resume()`, `requires_approval`, `logosai runs` | Tool loops only: not `react()`, not a whole multi-agent plan. Approval is on the command line, no web screen |
+| **Resume and approval** | `run_id`, `resume()`, `requires_approval`, `logosai runs` | Tool loops only, not `react()`. A multi-agent workflow has its own store, see Orchestration. Approval is on the command line, no web screen |
 | **Knowledge** | `KnowledgeBase`, `use_knowledge()`, `logosai kb` — search, relations and source lookup as agent tools | Needs a running [logosai-ontology](https://github.com/maior/logosai-ontology) server |
 | **ReAct** | `react()` — think, act, observe | On gemini-2.5-flash-lite: lookups answered correctly in 8 of 10 runs (small sample) |
 | **Memory** | `memorize()`, `recall()` — PostgreSQL with an in-memory fallback; SQLite store for personal mode; embedding search | Embedding search needs an embedding provider |
@@ -54,10 +72,9 @@ The last column says what we know from running it against real models, including
 | **MCP bridge** | `logosai mcp` — use your agents from Claude Code or Codex | — |
 | **Self-evolution** | `logosai.evolution` — detect failures, propose fixes | Off by default. Automatic repair and deploy need an agent runtime and [FORGE](#forge-agent-builder-optional) |
 
-**Not in this package.** The desktop, document-generation, maps and scheduled-report agents described further
-down run in the authors' reference deployment (an ACP server with about 90 registered agents). That deployment is
+**Not in this package.** The desktop, document-generation, maps and scheduled-report agents run in the authors' reference deployment (an ACP server with about 90 registered agents). That deployment is
 not published. This repository ships the framework, the server (`SimpleACPServer`) and two sample agents; the
-sections below that describe those agents are marked.
+agents of that deployment are described in [a section of their own](#agents-of-the-reference-deployment).
 
 ## Which framework fits
 
@@ -104,7 +121,7 @@ async def joke_agent(query, context=None, llm=None):
 async def main():
     instance = joke_agent()              # @agent returns a factory — create an instance
     result = await instance.process("cats")
-    print(result.content["answer"])
+    print(result.content.get("answer") or result.message)   # message says what went wrong
 
 asyncio.run(main())
 ```
@@ -148,7 +165,7 @@ curl localhost:9000/jsonrpc -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"list_agents"}'
 
 # SSE streaming
-curl -N "localhost:9000/stream?query=3+5&agent_id=math_agent"
+curl -N "localhost:9000/stream?query=3%2B5&agent_id=math_agent"
 ```
 
 ### 5. Connect Agents You Already Have
@@ -266,7 +283,7 @@ python -c "import logosai; print(logosai.__version__)"
 logosai --help
 ```
 
-Then set one provider key (`export GOOGLE_API_KEY=...`, or see the note at the top for other providers) and run the first example in [Quick Start](#quick-start).
+Then run `logosai demo`, set one provider key (see the table at the top) and run the first example in [Quick Start](#quick-start).
 
 On Ubuntu, `python3 -m venv` needs the `python3-venv` package (`sudo apt install python3-venv`). Ubuntu 22.04 ships Python 3.10, which is too old — install 3.11 or newer first.
 
@@ -504,29 +521,6 @@ correct; approval is your judgement.
 
 **Capabilities**: Tool Use · ReAct · Memory (embedding search) · Goal Decomposition · Streaming · Structured Output · Error Recovery · Context Management
 
-### Document Generation — Desktop Native
-
-> Reference deployment only — these agents are not in the public repositories.
-
-Generate professional documents through natural language:
-
-```
-"SpaceX 회사 정보를 PPT로 만들어줘"
-→ internet_agent (search) → pptx_generator_agent (generate)
-→ PowerPoint opens and builds slides in real-time
-
-"Docker 매뉴얼을 워드로 만들어줘"
-→ docx_generator_agent → Word document with tables, charts, metrics
-```
-
-| Feature | Details |
-|---------|---------|
-| **PPT Generation** | 101 themes × 15 layouts, Desktop Native (AppleScript) + python-pptx fallback |
-| **DOCX Generation** | 8 doc_types × 8 themes, Hybrid mode (python-docx tables + Desktop Native text) |
-| **Google Maps** | Place search + directions + interactive map rendering |
-| **File Search** | Spotlight + find + grep — local filesystem search with content matching |
-| **Capability Protocol** | Agent auto-composition via DAG (Level B composite + Level C autonomous) |
-
 ### Observability — LogosPulse
 
 OpenTelemetry-style tracing and metrics for every agent execution. **Opt-in** — nothing is sent
@@ -601,50 +595,9 @@ Agent fails → FailureLogger → 30% threshold → FORGE improves
 → hot_register (zero-downtime deploy) → EvolutionMonitor tracks
 ```
 
-### Desktop Agent
-
-> Reference deployment only — these agents are not in the public repositories.
-
-Control your desktop through natural language — each agent independent:
-
-```
-desktop_agent (dynamic LLM router — no hardcoded routes)
-├── call_agent("kakaotalk_agent")       → KakaoTalk messaging
-├── call_agent("mail_desktop_agent")    → Gmail read/compose/attach
-├── call_agent("notion_desktop_agent")  → Notion pages/todos
-├── call_agent("multi_ai_inquiry_agent") → ChatGPT/Claude/Gemini compare
-├── call_agent("auto_report_agent")     → Scheduled search + delivery
-└── screen_analyzer (lightweight 0.1s + Vision 3s fallback)
-```
-
-| Feature | macOS | Ubuntu |
-|---------|-------|--------|
-| Gmail read/compose/reply/attach | ✅ | ✅ Chrome CDP |
-| KakaoTalk messaging | ✅ AppleScript | ❌ |
-| Notion read/create/todos | ✅ Keyboard + Vision | ✅ |
-| Multi-AI Inquiry | ✅ App + Chrome | ✅ Chrome |
-| Auto Reports (scheduled) | ✅ | ✅ |
-| ScreenAnalyzer (lightweight + Vision) | ✅ | ✅ |
-| Intent Verification | ✅ | ✅ |
-
-**ScreenAnalyzer**: Lightweight check first (~0.1s AppleScript/JS) → Vision fallback only when needed (~3s). **Intent Verification**: verifies all preconditions before irreversible actions. **No Trace**: closes windows and restores previous app after completion (Cmd+W, not Cmd+Q).
-
-### Auto Reports
-
-> Reference deployment only — not in the public repositories.
-
-```
-"Every morning at 8am, search Seoul weather and send via KakaoTalk"
-"If Bitcoin exceeds $80,000, notify me by email"
-```
-
-Conditional execution · AI summary · Multi-channel (KakaoTalk/Gmail/Telegram)
-
-Web management: `http://localhost:8010/auto-reports`
-
 ## Testing
 
-About 1,300 tests. They run without API keys or network — model calls are faked:
+About 1,700 tests. They run without API keys or network — model calls are faked:
 
 ```bash
 pip install -e ".[dev]"
@@ -773,13 +726,81 @@ Measured on 2026-11-30 with a fresh install on macOS.
 | `import logosai` fails inside the install folder | `module 'logosai' has no attribute ...` when you start Python in `~/logosai` | Start Python from another folder, or from `~/logosai/logosai-framework` — the folder contains a link named `logosai` that Python picks up first |
 | macOS: "PostgreSQL installed but not running" although it is running | A warning during the prerequisite check | Ignore it if the connection test in step 4 succeeds |
 
+## Agents of the reference deployment
+
+These agents run in the authors' own deployment. They are **not in the public repositories** and do not come
+with `pip install logosai`. They show what has been built on the framework.
+
+<details>
+<summary>Document generation, desktop control and scheduled reports</summary>
+
+### Document Generation — Desktop Native
+
+Generate professional documents through natural language:
+
+```
+"SpaceX 회사 정보를 PPT로 만들어줘"
+→ internet_agent (search) → pptx_generator_agent (generate)
+→ PowerPoint opens and builds slides in real-time
+
+"Docker 매뉴얼을 워드로 만들어줘"
+→ docx_generator_agent → Word document with tables, charts, metrics
+```
+
+| Feature | Details |
+|---------|---------|
+| **PPT Generation** | 101 themes × 15 layouts, Desktop Native (AppleScript) + python-pptx fallback |
+| **DOCX Generation** | 8 doc_types × 8 themes, Hybrid mode (python-docx tables + Desktop Native text) |
+| **Google Maps** | Place search + directions + interactive map rendering |
+| **File Search** | Spotlight + find + grep — local filesystem search with content matching |
+| **Capability Protocol** | Agent auto-composition via DAG (Level B composite + Level C autonomous) |
+
+### Desktop Agent
+
+Control your desktop through natural language — each agent independent:
+
+```
+desktop_agent (dynamic LLM router — no hardcoded routes)
+├── call_agent("kakaotalk_agent")       → KakaoTalk messaging
+├── call_agent("mail_desktop_agent")    → Gmail read/compose/attach
+├── call_agent("notion_desktop_agent")  → Notion pages/todos
+├── call_agent("multi_ai_inquiry_agent") → ChatGPT/Claude/Gemini compare
+├── call_agent("auto_report_agent")     → Scheduled search + delivery
+└── screen_analyzer (lightweight 0.1s + Vision 3s fallback)
+```
+
+| Feature | macOS | Ubuntu |
+|---------|-------|--------|
+| Gmail read/compose/reply/attach | ✅ | ✅ Chrome CDP |
+| KakaoTalk messaging | ✅ AppleScript | ❌ |
+| Notion read/create/todos | ✅ Keyboard + Vision | ✅ |
+| Multi-AI Inquiry | ✅ App + Chrome | ✅ Chrome |
+| Auto Reports (scheduled) | ✅ | ✅ |
+| ScreenAnalyzer (lightweight + Vision) | ✅ | ✅ |
+| Intent Verification | ✅ | ✅ |
+
+**ScreenAnalyzer**: Lightweight check first (~0.1s AppleScript/JS) → Vision fallback only when needed (~3s). **Intent Verification**: verifies all preconditions before irreversible actions. **No Trace**: closes windows and restores previous app after completion (Cmd+W, not Cmd+Q).
+
+### Auto Reports
+
+```
+"Every morning at 8am, search Seoul weather and send via KakaoTalk"
+"If Bitcoin exceeds $80,000, notify me by email"
+```
+
+Conditional execution · AI summary · Multi-channel (KakaoTalk/Gmail/Telegram)
+
+Web management: `http://localhost:8010/auto-reports`
+
+</details>
+
 ## Requirements
 
 **Core**: Python 3.11+, aiohttp, pydantic, loguru
 
-**LLM** (`pip install logosai[llm]`): openai, anthropic, google-genai — native SDKs, no langchain
+**LLM** (`pip install "logosai[llm]"`): openai, anthropic, google-genai — native SDKs, no langchain
 
-**LangChain** (`pip install logosai[langchain]`): opt-in only, for legacy integrations
+**LangChain** (`pip install "logosai[langchain]"`): opt-in only, for legacy integrations
 
 **Desktop Agent**: macOS: Peekaboo + Accessibility · Ubuntu: xdotool, xclip, scrot
 

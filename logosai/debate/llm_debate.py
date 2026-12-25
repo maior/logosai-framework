@@ -51,8 +51,8 @@ class LLMDebateSystem(SimpleDebateSystem):
 
     def __init__(
         self,
-        provider: str = "google",
-        model: str = "gemini-2.5-flash-lite",
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
         temperature: float = 0.1,
         domain: Optional[str] = None,
         timeout: int = 30,

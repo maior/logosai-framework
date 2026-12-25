@@ -150,8 +150,6 @@ class AgenticReasoning:
     def _create_default_llm(self) -> LLMClient:
         """기본 LLM 클라이언트 생성"""
         return LLMClient(
-            provider="google",
-            model="gemini-2.5-flash-lite",
             temperature=0.7
         )
     

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "logosai"
-version = "0.18.0"
+version = "0.18.1"
 description = "Build an AI agent in 4 lines, orchestrate many, and see every run."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -104,7 +104,7 @@ exclude = ["logosai.examples*", "tests*"]
 
 # G4 (2026-07-06): py.typed 마커 배포 — 소비자 IDE·mypy 가 타입 힌트를 쓸 수 있게.
 [tool.setuptools.package-data]
-logosai = ["py.typed", "llms.txt"]
+logosai = ["py.typed", "llms.txt", "config/*.json"]
 
 [tool.black]
 line-length = 88
